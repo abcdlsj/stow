@@ -45,8 +45,18 @@ impl Stow {
         profile: VaultProfile,
         passphrase: Option<&str>,
     ) -> Result<Self> {
-        let app_id = validate_app_id(app_id.into())?;
         let cipher = profile.encryption.unlock(passphrase)?;
+        Self::open_with_cipher(app_id, profile, cipher)
+    }
+
+    /// Opens Stow with an already-unlocked `Cipher` (avoids re-running Argon2id
+    /// when serving multiple `app_id` namespaces from a single sidecar session).
+    pub fn open_with_cipher(
+        app_id: impl Into<String>,
+        profile: VaultProfile,
+        cipher: Cipher,
+    ) -> Result<Self> {
+        let app_id = validate_app_id(app_id.into())?;
         let driver = build_driver(&profile.backend)?;
         Ok(Self {
             app_id,

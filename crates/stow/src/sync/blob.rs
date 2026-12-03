@@ -53,6 +53,11 @@ impl<'a> BlobStore<'a> {
         Ok(Some(plain))
     }
 
+    pub fn exists(&self, hash: &str) -> Result<bool> {
+        let path = self.blob_path(hash)?;
+        Ok(self.driver.get(&path)?.is_some())
+    }
+
     pub fn delete(&self, hash: &str) -> Result<()> {
         let path = self.blob_path(hash)?;
         self.driver.delete(&path)

@@ -43,6 +43,19 @@ _, err = s.Docs().Put(ctx, "notes/welcome", []byte("# Hello"), "text/markdown")
 hash, err := s.Blobs().Put(ctx, []byte("cover-image-bytes"))
 ```
 
+## Sidecar Daemon (`stowd`)
+
+For non-Rust/Go apps (Swift, Tauri, Electron, Flutter, Python, Node), build and spawn the single-binary `stowd` sidecar (`crates/stowd`):
+
+```bash
+cargo build --release -p stowd
+stowd --stdio --app zoet            # NDJSON JSON-RPC 2.0 over stdin/stdout (default)
+stowd --http 127.0.0.1:0 --app zoet # HTTP/1.1 + Bearer token (prints ready JSON on stdout)
+stowd --socket /tmp/stowd.sock      # Unix Domain Socket + Bearer token
+```
+
+See [docs/SIDECAR.md](docs/SIDECAR.md) for the full JSON-RPC 2.0 protocol and CLI flags.
+
 ## Wire Specification
 
 See [docs/SPEC.md](docs/SPEC.md) for the `STOW1` envelope format, Vault Profile schema, and storage layout shared identically by the Rust and Go SDKs.

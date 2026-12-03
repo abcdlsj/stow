@@ -26,7 +26,7 @@ impl KvRecord {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct KvSyncReport {
     pub pushed: usize,
     pub pulled: usize,
