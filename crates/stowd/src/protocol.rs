@@ -131,10 +131,10 @@ impl RpcError {
                 "PRECONDITION_FAILED",
                 format!("precondition failed (concurrent write) on {p}"),
             ),
-            StowError::InvalidAppId(id) => Self::new(
+            StowError::InvalidScope(id) => Self::new(
                 ERR_INVALID_ARGUMENT,
-                "INVALID_APP_ID",
-                format!("invalid app id: {id}"),
+                "INVALID_SCOPE",
+                format!("invalid scope or collection name: {id}"),
             ),
             StowError::InvalidArgument(msg) => {
                 Self::new(ERR_INVALID_ARGUMENT, "INVALID_ARGUMENT", msg)

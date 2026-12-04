@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -6,33 +6,24 @@ use std::sync::{Arc, Mutex};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use stow::crypto::Cipher;
-use stow::onboard::{
-    cloudflare_r2_token_url, init_local_vault, poll_github_device_token, provision_cloudflare_r2,
-    provision_github_vault, start_github_device_flow, DevicePollStatus,
-};
+use stow::onboard::{cloudflare_r2_token_url, DevicePollStatus, GitHubDeviceFlow};
 use stow::profile::{BackendConfig, VaultProfile};
-use stow::sync::doc::DocPutOutcome;
-use stow::sync::kv::KvRecord;
-use stow::Stow;
+use stow::{Entry, LocalStore, MemoryStore, PutOutcome, Scope, Vault};
 
 use crate::protocol::{RpcError, RpcRequest, RpcResponse, JSONRPC_VERSION};
 
 struct UnlockedSession {
-    profile: VaultProfile,
-    cipher: Cipher,
-    apps: HashMap<String, Stow>,
+    vault: Vault,
+    open_apps: BTreeSet<String>,
 }
 
 impl UnlockedSession {
-    fn app(&mut self, app_id: &str) -> Result<&Stow, RpcError> {
-        if !self.apps.contains_key(app_id) {
-            let instance =
-                Stow::open_with_cipher(app_id, self.profile.clone(), self.cipher.clone())
-                    .map_err(RpcError::from_stow)?;
-            self.apps.insert(app_id.to_string(), instance);
-        }
-        Ok(self.apps.get(app_id).expect("app just inserted"))
+    fn scope(&mut self, app_id: &str) -> Result<Scope, RpcError> {
+        let scope = self.vault.scope(app_id);
+        // Validate app_id eagerly so invalid scope names fail immediately.
+        scope.path().map_err(RpcError::from_stow)?;
+        self.open_apps.insert(app_id.to_string());
+        Ok(scope)
     }
 }
 
@@ -76,14 +67,14 @@ impl SidecarService {
         let mut st = self.state.lock().unwrap();
         let path = resolve_vault_path(st.vault_path.as_ref());
         let profile = VaultProfile::load_from(&path).map_err(RpcError::from_stow)?;
-        let cipher = profile
-            .encryption
-            .unlock(passphrase)
-            .map_err(RpcError::from_stow)?;
+        let mut builder = Vault::builder().profile(profile);
+        if let Some(pass) = passphrase {
+            builder = builder.passphrase(pass);
+        }
+        let vault = builder.open().map_err(RpcError::from_stow)?;
         st.unlocked = Some(UnlockedSession {
-            profile,
-            cipher,
-            apps: HashMap::new(),
+            vault,
+            open_apps: BTreeSet::new(),
         });
         Ok(())
     }
@@ -172,15 +163,14 @@ impl SidecarService {
         let path = resolve_vault_path(st.vault_path.as_ref());
         let configured = path.is_file();
         if let Some(ref sess) = st.unlocked {
-            let mut open_apps: Vec<&str> = sess.apps.keys().map(String::as_str).collect();
-            open_apps.sort_unstable();
+            let open_apps: Vec<&str> = sess.open_apps.iter().map(String::as_str).collect();
             Ok(json!({
                 "vault_configured": configured,
                 "vault_path": path.display().to_string(),
                 "unlocked": true,
                 "default_app_id": st.default_app_id,
                 "open_apps": open_apps,
-                "profile": summarize_profile(&sess.profile),
+                "profile": summarize_profile(sess.vault.profile()),
             }))
         } else {
             Ok(json!({
@@ -242,14 +232,14 @@ impl SidecarService {
             )));
         }
         let profile = VaultProfile::load_from(&path).map_err(RpcError::from_stow)?;
-        let cipher = profile
-            .encryption
-            .unlock(p.passphrase.as_deref())
-            .map_err(RpcError::from_stow)?;
+        let mut builder = Vault::builder().profile(profile.clone());
+        if let Some(pass) = p.passphrase {
+            builder = builder.passphrase(pass);
+        }
+        let vault = builder.open().map_err(RpcError::from_stow)?;
         st.unlocked = Some(UnlockedSession {
-            profile: profile.clone(),
-            cipher,
-            apps: HashMap::new(),
+            vault,
+            open_apps: BTreeSet::new(),
         });
         Ok(json!({
             "unlocked": true,
@@ -270,8 +260,11 @@ impl SidecarService {
             auto_unlock: bool,
         }
         let p: Params = parse_params(params)?;
-        let profile = init_local_vault(p.root, p.passphrase.as_deref(), false)
-            .map_err(RpcError::from_stow)?;
+        let mut builder = Vault::onboard().local(p.root);
+        if let Some(ref pass) = p.passphrase {
+            builder = builder.passphrase(pass);
+        }
+        let profile = builder.build_profile().map_err(RpcError::from_stow)?;
         self.finalize_provisioned_profile(
             profile,
             p.passphrase.as_deref(),
@@ -286,7 +279,7 @@ impl SidecarService {
             client_id: String,
         }
         let p: Params = parse_params(params)?;
-        let challenge = start_github_device_flow(&p.client_id).map_err(RpcError::from_stow)?;
+        let challenge = GitHubDeviceFlow::start(&p.client_id).map_err(RpcError::from_stow)?;
         serde_json::to_value(challenge).map_err(|e| RpcError::invalid_params(e.to_string()))
     }
 
@@ -298,7 +291,7 @@ impl SidecarService {
         }
         let p: Params = parse_params(params)?;
         let status =
-            poll_github_device_token(&p.client_id, &p.device_code).map_err(RpcError::from_stow)?;
+            GitHubDeviceFlow::poll(&p.client_id, &p.device_code).map_err(RpcError::from_stow)?;
         match status {
             DevicePollStatus::Pending => Ok(json!({ "status": "pending" })),
             DevicePollStatus::SlowDown => Ok(json!({ "status": "slow_down" })),
@@ -320,9 +313,11 @@ impl SidecarService {
             auto_unlock: bool,
         }
         let p: Params = parse_params(params)?;
-        let profile =
-            provision_github_vault(&p.token, &p.repo_name, p.passphrase.as_deref(), false)
-                .map_err(RpcError::from_stow)?;
+        let mut builder = Vault::onboard().github(&p.token).repo(&p.repo_name);
+        if let Some(ref pass) = p.passphrase {
+            builder = builder.passphrase(pass);
+        }
+        let profile = builder.build_profile().map_err(RpcError::from_stow)?;
         self.finalize_provisioned_profile(
             profile,
             p.passphrase.as_deref(),
@@ -345,15 +340,17 @@ impl SidecarService {
             auto_unlock: bool,
         }
         let p: Params = parse_params(params)?;
-        let profile = provision_cloudflare_r2(
-            &p.cf_api_token,
-            &p.bucket_name,
-            &p.r2_access_key_id,
-            &p.r2_secret_access_key,
-            p.passphrase.as_deref(),
-            false,
-        )
-        .map_err(RpcError::from_stow)?;
+        let mut builder = Vault::onboard()
+            .cloudflare_r2(
+                &p.cf_api_token,
+                &p.r2_access_key_id,
+                &p.r2_secret_access_key,
+            )
+            .bucket(&p.bucket_name);
+        if let Some(ref pass) = p.passphrase {
+            builder = builder.passphrase(pass);
+        }
+        let profile = builder.build_profile().map_err(RpcError::from_stow)?;
         self.finalize_provisioned_profile(
             profile,
             p.passphrase.as_deref(),
@@ -379,14 +376,14 @@ impl SidecarService {
         };
         let mut unlocked = false;
         if auto_unlock {
-            let cipher = profile
-                .encryption
-                .unlock(passphrase)
-                .map_err(RpcError::from_stow)?;
+            let mut builder = Vault::builder().profile(profile.clone());
+            if let Some(pass) = passphrase {
+                builder = builder.passphrase(pass);
+            }
+            let vault = builder.open().map_err(RpcError::from_stow)?;
             st.unlocked = Some(UnlockedSession {
-                profile: profile.clone(),
-                cipher,
-                apps: HashMap::new(),
+                vault,
+                open_apps: BTreeSet::new(),
             });
             unlocked = true;
         }
@@ -397,9 +394,9 @@ impl SidecarService {
         }))
     }
 
-    fn with_app<F, T>(&self, app_id_param: Option<String>, f: F) -> Result<T, RpcError>
+    fn with_scope<F, T>(&self, app_id_param: Option<String>, f: F) -> Result<T, RpcError>
     where
-        F: FnOnce(&Stow) -> Result<T, RpcError>,
+        F: FnOnce(&Scope) -> Result<T, RpcError>,
     {
         let mut st = self.state.lock().unwrap();
         let app_id = app_id_param
@@ -408,11 +405,11 @@ impl SidecarService {
                 RpcError::invalid_params("missing app_id (pass params.app_id or start with --app)")
             })?;
         let sess = st.unlocked.as_mut().ok_or_else(RpcError::vault_locked)?;
-        let instance = sess.app(&app_id)?;
-        f(instance)
+        let scope = sess.scope(&app_id)?;
+        f(&scope)
     }
 
-    // ---- KV ----
+    // ---- KV (bridged onto Collection<Value>("kv") until Step 2 RPC v2) ----
 
     fn handle_kv_get(&self, params: Value) -> Result<Value, RpcError> {
         #[derive(Deserialize)]
@@ -421,17 +418,16 @@ impl SidecarService {
             key: String,
         }
         let p: Params = parse_params(params)?;
-        self.with_app(p.app_id, |s| {
-            let rec = s.kv().get_record(&p.key).map_err(RpcError::from_stow)?;
+        self.with_scope(p.app_id, |s| {
+            let rec = s
+                .collection::<Value>("kv")
+                .lww()
+                .get(&p.key)
+                .map_err(RpcError::from_stow)?;
             match rec {
-                Some(r) if !r.deleted => Ok(json!({
+                Some(r) => Ok(json!({
                     "found": true,
                     "value": r.value,
-                    "record": r,
-                })),
-                Some(r) => Ok(json!({
-                    "found": false,
-                    "value": Value::Null,
                     "record": r,
                 })),
                 None => Ok(json!({
@@ -452,13 +448,15 @@ impl SidecarService {
             updated_at_ms: Option<u64>,
         }
         let p: Params = parse_params(params)?;
-        self.with_app(p.app_id, |s| {
-            let rec = match p.updated_at_ms {
-                Some(ts) => s.kv().set_with_timestamp(&p.key, &p.value, ts),
-                None => s.kv().set(&p.key, &p.value),
+        self.with_scope(p.app_id, |s| {
+            let col = s.collection::<Value>("kv").lww();
+            let mut req = col.put(&p.key, &p.value);
+            if let Some(ts) = p.updated_at_ms {
+                req = req.timestamp(ts);
             }
-            .map_err(RpcError::from_stow)?;
-            serde_json::to_value(rec).map_err(|e| RpcError::invalid_params(e.to_string()))
+            let outcome = req.send().map_err(RpcError::from_stow)?;
+            serde_json::to_value(outcome.entry())
+                .map_err(|e| RpcError::invalid_params(e.to_string()))
         })
     }
 
@@ -469,9 +467,11 @@ impl SidecarService {
             key: String,
         }
         let p: Params = parse_params(params)?;
-        self.with_app(p.app_id, |s| {
-            let rec = s.kv().delete(&p.key).map_err(RpcError::from_stow)?;
-            serde_json::to_value(rec).map_err(|e| RpcError::invalid_params(e.to_string()))
+        self.with_scope(p.app_id, |s| {
+            s.collection::<Value>("kv")
+                .delete(&p.key)
+                .map_err(RpcError::from_stow)?;
+            Ok(json!({ "key": p.key, "deleted": true }))
         })
     }
 
@@ -481,8 +481,11 @@ impl SidecarService {
             app_id: Option<String>,
         }
         let p: Params = parse_optional_params(params)?;
-        self.with_app(p.app_id, |s| {
-            let records = s.kv().list().map_err(RpcError::from_stow)?;
+        self.with_scope(p.app_id, |s| {
+            let records = s
+                .collection::<Value>("kv")
+                .list()
+                .map_err(RpcError::from_stow)?;
             Ok(json!({ "records": records }))
         })
     }
@@ -492,19 +495,33 @@ impl SidecarService {
         struct Params {
             app_id: Option<String>,
             #[serde(default)]
-            local: BTreeMap<String, KvRecord>,
+            local: BTreeMap<String, Entry<Value>>,
         }
-        let mut p: Params = parse_params(params)?;
-        self.with_app(p.app_id, |s| {
-            let report = s.kv().sync_map(&mut p.local).map_err(RpcError::from_stow)?;
+        let p: Params = parse_params(params)?;
+        self.with_scope(p.app_id, |s| {
+            let mut store = MemoryStore::new();
+            for entry in p.local.into_values() {
+                store.insert(entry);
+            }
+            let report = s
+                .collection::<Value>("kv")
+                .lww()
+                .sync(&mut store)
+                .map_err(RpcError::from_stow)?;
+            let merged: BTreeMap<String, Entry<Value>> = store
+                .list()
+                .map_err(RpcError::from_stow)?
+                .into_iter()
+                .map(|e| (e.key.clone(), e))
+                .collect();
             Ok(json!({
                 "report": report,
-                "merged": p.local,
+                "merged": merged,
             }))
         })
     }
 
-    // ---- Docs ----
+    // ---- Docs (bridged onto Collection<Value>("docs").keep_both() until Step 2 RPC v2) ----
 
     fn handle_docs_get(&self, params: Value) -> Result<Value, RpcError> {
         #[derive(Deserialize)]
@@ -513,8 +530,12 @@ impl SidecarService {
             id: String,
         }
         let p: Params = parse_params(params)?;
-        self.with_app(p.app_id, |s| {
-            let doc = s.docs().get(&p.id).map_err(RpcError::from_stow)?;
+        self.with_scope(p.app_id, |s| {
+            let entry = s
+                .collection::<Value>("docs")
+                .get(&p.id)
+                .map_err(RpcError::from_stow)?;
+            let doc = entry.map(entry_to_legacy_doc_json);
             Ok(json!({
                 "found": doc.is_some(),
                 "doc": doc,
@@ -533,12 +554,18 @@ impl SidecarService {
         }
         let p: Params = parse_params(params)?;
         let (bytes, ct) = decode_doc_content(p.content_b64, p.content_utf8, p.content_type)?;
-        self.with_app(p.app_id, |s| {
-            let doc = s
-                .docs()
-                .put(&p.id, &bytes, &ct)
+        let payload = json!({
+            "content_type": ct,
+            "content_b64": B64.encode(&bytes),
+        });
+        self.with_scope(p.app_id, |s| {
+            let outcome = s
+                .collection::<Value>("docs")
+                .keep_both()
+                .put(&p.id, &payload)
+                .send()
                 .map_err(RpcError::from_stow)?;
-            serde_json::to_value(doc).map_err(|e| RpcError::invalid_params(e.to_string()))
+            Ok(entry_to_legacy_doc_json(outcome.entry().clone()))
         })
     }
 
@@ -554,23 +581,30 @@ impl SidecarService {
         }
         let p: Params = parse_params(params)?;
         let (bytes, ct) = decode_doc_content(p.content_b64, p.content_utf8, p.content_type)?;
-        self.with_app(p.app_id, |s| {
+        let payload = json!({
+            "content_type": ct,
+            "content_b64": B64.encode(&bytes),
+        });
+        self.with_scope(p.app_id, |s| {
             let outcome = s
-                .docs()
-                .put_checked(&p.id, p.base_rev, &bytes, &ct)
+                .collection::<Value>("docs")
+                .keep_both()
+                .put(&p.id, &payload)
+                .if_rev(p.base_rev)
+                .send()
                 .map_err(RpcError::from_stow)?;
             match outcome {
-                DocPutOutcome::Saved(doc) => Ok(json!({
+                PutOutcome::Saved(entry) | PutOutcome::Skipped { remote: entry } => Ok(json!({
                     "outcome": "saved",
-                    "doc": doc,
+                    "doc": entry_to_legacy_doc_json(entry),
                 })),
-                DocPutOutcome::Conflict {
+                PutOutcome::Conflict {
                     remote,
-                    conflict_doc,
+                    conflict_entry,
                 } => Ok(json!({
                     "outcome": "conflict",
-                    "remote": remote,
-                    "conflict_doc": conflict_doc,
+                    "remote": entry_to_legacy_doc_json(remote),
+                    "conflict_doc": entry_to_legacy_doc_json(conflict_entry),
                 })),
             }
         })
@@ -583,8 +617,10 @@ impl SidecarService {
             id: String,
         }
         let p: Params = parse_params(params)?;
-        self.with_app(p.app_id, |s| {
-            s.docs().delete(&p.id).map_err(RpcError::from_stow)?;
+        self.with_scope(p.app_id, |s| {
+            s.collection::<Value>("docs")
+                .delete(&p.id)
+                .map_err(RpcError::from_stow)?;
             Ok(json!({ "deleted": true }))
         })
     }
@@ -595,8 +631,14 @@ impl SidecarService {
             app_id: Option<String>,
         }
         let p: Params = parse_optional_params(params)?;
-        self.with_app(p.app_id, |s| {
-            let ids = s.docs().list_ids().map_err(RpcError::from_stow)?;
+        self.with_scope(p.app_id, |s| {
+            let ids: Vec<String> = s
+                .collection::<Value>("docs")
+                .list()
+                .map_err(RpcError::from_stow)?
+                .into_iter()
+                .map(|e| e.key)
+                .collect();
             Ok(json!({ "ids": ids }))
         })
     }
@@ -613,7 +655,7 @@ impl SidecarService {
         let data = B64
             .decode(&p.data_b64)
             .map_err(|e| RpcError::invalid_params(format!("invalid data_b64: {e}")))?;
-        self.with_app(p.app_id, |s| {
+        self.with_scope(p.app_id, |s| {
             let hash = s.blobs().put(&data).map_err(RpcError::from_stow)?;
             Ok(json!({ "hash": hash }))
         })
@@ -626,7 +668,7 @@ impl SidecarService {
             hash: String,
         }
         let p: Params = parse_params(params)?;
-        self.with_app(p.app_id, |s| {
+        self.with_scope(p.app_id, |s| {
             let data = s.blobs().get(&p.hash).map_err(RpcError::from_stow)?;
             Ok(json!({
                 "found": data.is_some(),
@@ -642,7 +684,7 @@ impl SidecarService {
             hash: String,
         }
         let p: Params = parse_params(params)?;
-        self.with_app(p.app_id, |s| {
+        self.with_scope(p.app_id, |s| {
             let exists = s.blobs().exists(&p.hash).map_err(RpcError::from_stow)?;
             Ok(json!({ "exists": exists }))
         })
@@ -655,11 +697,37 @@ impl SidecarService {
             hash: String,
         }
         let p: Params = parse_params(params)?;
-        self.with_app(p.app_id, |s| {
+        self.with_scope(p.app_id, |s| {
             s.blobs().delete(&p.hash).map_err(RpcError::from_stow)?;
             Ok(json!({ "deleted": true }))
         })
     }
+}
+
+fn entry_to_legacy_doc_json(entry: Entry<Value>) -> Value {
+    let content_type = entry
+        .value
+        .get("content_type")
+        .and_then(Value::as_str)
+        .unwrap_or("text/plain; charset=utf-8")
+        .to_string();
+    let content_b64 = entry
+        .value
+        .get("content_b64")
+        .and_then(Value::as_str)
+        .map(String::from)
+        .unwrap_or_else(|| match &entry.value {
+            Value::String(s) => B64.encode(s.as_bytes()),
+            other => B64.encode(other.to_string().as_bytes()),
+        });
+    json!({
+        "id": entry.key,
+        "rev": entry.rev,
+        "updated_at_ms": entry.updated_at_ms,
+        "device_id": entry.device_id,
+        "content_type": content_type,
+        "content_b64": content_b64,
+    })
 }
 
 fn default_true() -> bool {

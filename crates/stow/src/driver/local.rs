@@ -1,10 +1,19 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use sha2::{Digest, Sha256};
 
 use crate::driver::{PutCondition, StorageDriver, StoredObject};
 use crate::error::{Error, Result};
+
+static LOCAL_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn local_write_lock() -> &'static Mutex<()> {
+    LOCAL_WRITE_LOCK.get_or_init(|| Mutex::new(()))
+}
 
 pub struct LocalDriver {
     root: PathBuf,
@@ -45,6 +54,7 @@ impl StorageDriver for LocalDriver {
 
     fn put(&self, path: &str, data: &[u8], cond: PutCondition<'_>) -> Result<String> {
         let full = self.resolve(path)?;
+        let _guard = local_write_lock().lock().unwrap_or_else(|e| e.into_inner());
         match cond {
             PutCondition::Always => {}
             PutCondition::IfAbsent => {
@@ -65,7 +75,8 @@ impl StorageDriver for LocalDriver {
         if let Some(parent) = full.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = full.with_extension(format!("tmp.{}", std::process::id()));
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = full.with_extension(format!("tmp.{}.{seq}", std::process::id()));
         fs::write(&tmp, data)?;
         fs::rename(&tmp, &full)?;
         Ok(Self::version_of(data))

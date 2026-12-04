@@ -1,8 +1,7 @@
 use std::env;
 use std::path::Path;
 
-use stow::profile::VaultProfile;
-use stow::Stow;
+use stow::{Vault, VaultProfile};
 
 fn main() {
     let args: Vec<String> = env::args().collect();
@@ -14,20 +13,26 @@ fn main() {
     let pass = &args[2];
     let go_blob_hash = &args[3];
 
-    let s = Stow::open_with_profile("interop", profile, Some(pass)).expect("unlock vault in rust");
+    let vault = Vault::builder()
+        .profile(profile)
+        .passphrase(pass)
+        .open()
+        .expect("unlock vault in rust");
+    let scope = vault.scope("interop");
 
-    // Verify Go -> Rust decryption across KV, Docs, and Blobs.
-    let greeting: Option<String> = s.kv().get("greeting").expect("rust kv get");
+    // Verify Go -> Rust decryption across collections (kv, docs) and blobs.
+    let kv = scope.collection::<String>("kv").lww();
+    let greeting = kv.get("greeting").expect("rust kv get").map(|e| e.value);
     assert_eq!(greeting.as_deref(), Some("from-go"));
 
-    let doc = s
-        .docs()
+    let docs = scope.collection::<String>("docs").keep_both();
+    let doc = docs
         .get("hello")
         .expect("rust doc get")
         .expect("doc exists");
-    assert_eq!(doc.content_bytes().expect("doc bytes"), b"doc-from-go");
+    assert_eq!(doc.value, "doc-from-go");
 
-    let blob = s
+    let blob = scope
         .blobs()
         .get(go_blob_hash)
         .expect("rust blob get")
@@ -35,10 +40,12 @@ fn main() {
     assert_eq!(blob, b"blob-from-go");
 
     // Write Rust -> Go encrypted records.
-    s.kv().set("reply", &"from-rust").expect("rust kv set");
-    s.docs()
-        .put("hello-rust", b"doc-from-rust", "text/plain")
+    kv.put("reply", &"from-rust".to_string())
+        .send()
+        .expect("rust kv put");
+    docs.put("hello-rust", &"doc-from-rust".to_string())
+        .send()
         .expect("rust doc put");
-    let rust_blob_hash = s.blobs().put(b"blob-from-rust").expect("rust blob put");
+    let rust_blob_hash = scope.blobs().put(b"blob-from-rust").expect("rust blob put");
     println!("{rust_blob_hash}");
 }

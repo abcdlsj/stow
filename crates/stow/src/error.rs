@@ -7,8 +7,8 @@ pub enum Error {
     #[error("no stow vault configured (expected at {0})")]
     VaultNotConfigured(String),
 
-    #[error("invalid app id: {0}")]
-    InvalidAppId(String),
+    #[error("invalid scope or collection name: {0}")]
+    InvalidScope(String),
 
     #[error("invalid key or path: {0}")]
     InvalidArgument(String),
