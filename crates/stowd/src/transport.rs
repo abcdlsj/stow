@@ -86,6 +86,7 @@ pub fn run_http(service: Arc<SidecarService>, bind_addr: &str, token: &str) -> i
 
     emit_ready(json!({
         "ready": true,
+        "protocol_version": crate::service::PROTOCOL_VERSION,
         "version": env!("CARGO_PKG_VERSION"),
         "pid": std::process::id(),
         "transport": "http",
@@ -136,6 +137,7 @@ pub fn run_unix_socket(
 
     emit_ready(json!({
         "ready": true,
+        "protocol_version": crate::service::PROTOCOL_VERSION,
         "version": env!("CARGO_PKG_VERSION"),
         "pid": std::process::id(),
         "transport": "unix",

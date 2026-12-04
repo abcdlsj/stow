@@ -5,6 +5,27 @@
 //! - [`Scope`]: nested per-app / sub-module namespaces (`vault.scope("zoet").scope("playlists")`).
 //! - [`Collection<T>`] & [`Blobs`]: unified `get` / `put` / `delete` / `list` / `sync` verbs with
 //!   pluggable [`Policy`] (`Lww`, `KeepBoth`, `Fail`, `Custom`) and [`LocalStore<T>`] adapters.
+//!
+//! # Quick Start
+//!
+//! ```
+//! use stow::{MemoryStore, Vault};
+//!
+//! let dir = tempfile::tempdir().unwrap();
+//! let vault = Vault::onboard()
+//!     .local(dir.path())
+//!     .passphrase("correct-horse-battery")
+//!     .open()
+//!     .unwrap();
+//!
+//! let settings = vault.scope("zoet").collection::<f64>("settings").lww();
+//! settings.put("volume", &0.85).send().unwrap();
+//! assert_eq!(settings.get("volume").unwrap().unwrap().value, 0.85);
+//!
+//! let mut local = MemoryStore::new();
+//! let report = settings.sync(&mut local).unwrap();
+//! assert_eq!(report.pulled, 1);
+//! ```
 
 pub mod blobs;
 pub mod collection;
@@ -21,8 +42,9 @@ pub mod vault;
 
 pub use blobs::Blobs;
 pub use collection::{Collection, Entry, PutOutcome, PutRequest, SyncReport};
+pub use driver::ObjectMeta;
 pub use error::{Error, Result};
-pub use layer::{Layer, RetryLayer};
+pub use layer::{CacheLayer, Layer, RetryLayer};
 pub use local_store::{Cursor, JsonFileStore, LocalStore, MemoryStore};
 pub use onboard::{
     cloudflare_r2_token_url, DevicePollStatus, GitHubDeviceChallenge, GitHubDeviceFlow,

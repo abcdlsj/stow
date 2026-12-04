@@ -160,5 +160,5 @@ func (p *VaultProfile) SaveTo(path string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, raw, 0o600)
+	return atomicWriteDurable(path, raw, 0o600)
 }

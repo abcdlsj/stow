@@ -1,32 +1,50 @@
 # Stow
 
-Zero-config **S3 / Cloudflare R2 & GitHub** sync SDK for local-first apps — available in **Rust** (`crates/stow`) and **Go** (`github.com/abcdlsj/stow`) with a single wire-compatible encrypted format (`STOW1`).
+Zero-config **S3 / Cloudflare R2 & GitHub** sync SDK for local-first apps — available in **Rust** (`crates/stow`), **Go** (`github.com/abcdlsj/stow`), and as a single-binary JSON-RPC 2.0 sidecar daemon (`crates/stowd`) over a single wire-compatible encrypted format (`STOW1`).
 
-## Why Stow
+## Architecture (v0.2)
 
-- **Configure once, share across every app**: Users connect their GitHub repo or Cloudflare R2 / S3 bucket once; Stow writes a shared Vault profile (`~/.config/stow/vault.json`, `0600`). Every app calls `Stow::open("my-app")` / `stow.Open("my-app")` and automatically gets an isolated namespace (`apps/<app_id>/`).
-- **Zero-friction onboarding helpers**:
-  - **GitHub Device Flow** (`start_github_device_flow` → `provision_github_vault`): browser login + automatic private repo creation, zero manual PAT/repo setup.
-  - **Cloudflare R2 Provisioner** (`cloudflare_r2_token_url` → `provision_cloudflare_r2`): pre-filled token link + automatic `account_id` discovery and bucket creation.
-- **High-level sync primitives** (apps never touch S3/Git APIs directly):
-  - **KV (`kv()`)**: Per-key LWW (Last-Write-Wins) with tombstones and bidirectional `sync_map` / `SyncMap`.
-  - **Docs (`docs()`)**: Revisioned documents with optimistic concurrency and automatic `.conflict.<device>.<ts>` copies so edits are never silently overwritten.
-  - **Blobs (`blobs()`)**: Content-addressed SHA-256 deduplicated binary storage.
-- **Client-side E2EE built in**: Argon2id (`t=2, m=19456 KiB, p=1`) + XChaCha20-Poly1305 with path-bound AAD (`STOW1` envelope). Storage backends only ever see ciphertext.
+Stow is organized around **3 orthogonal layers**:
+
+1. **`Vault`** — Unlocked once via `Vault::builder()` / `Vault::onboard()` (or `stow.Open(...)` in Go) with composable **`Layer`** middleware (`RetryLayer`, `CacheLayer`, or custom layers).
+2. **`Scope`** — Composable nested namespaces (`vault.scope("zoet").scope("playlists")` → `apps/zoet/playlists/`).
+3. **`Collection<T>` & `Blobs`** — Unified 5-verb typed collections (`get`, `put`, `delete`, `list`, `sync`) with pluggable conflict **`Policy`** (`Lww`, `KeepBoth`, `Fail`, `Custom`) and **`LocalStore<T>`** adapters (`MemoryStore`, `JsonFileStore`, or custom SQLite/RocksDB), plus content-addressed SHA-256 deduplicated **`Blobs`**.
+
+## Performance & Data-Safety Guarantees
+
+- **Zero-download incremental `sync()`**: `StorageDriver::list_meta()` reuses S3 `ETag`, GitHub Tree `sha`, and LocalDir content hashes stored in `LocalStore::cursor()` — unchanged keys are skipped with **0 GETs, 0 decryptions, 0 JSON parses, and 0 PUTs**.
+- **Bounded parallel I/O**: `list()` and `sync()` parallelize fetches and pushes across bounded worker pools (`std::thread::scope` in Rust, goroutine pool in Go, default concurrency 16).
+- **Batched crash-safe durability**: `LocalDriver` and `JsonFileStore` use cross-process advisory file locking (`File::lock()` / `syscall.Flock`) + `fsync` + atomic rename, and `sync()` batches local writes via `begin_batch()` / `commit_batch()`.
+- **Zero lost updates / zero silent corruption**:
+  - Conditional CAS (`IfAbsent` / `IfMatch`) with bounded jittered retry loops on every write and tombstone delete.
+  - `Policy::KeepBoth` conflict copies use `IfAbsent` with monotonic suffix allocation so same-millisecond conflicts never overwrite each other.
+  - `Blobs::put` checks `head()` before encrypting/uploading; `Blobs::get` verifies SHA-256 integrity on every read.
+  - `Collection::get` verifies `record.key == requested_key` and path-bound XChaCha20-Poly1305 AAD prevents key-swap attacks.
 
 ## Quickstart
 
 ### Rust
 
 ```rust
-use stow::Stow;
+use stow::{CacheLayer, JsonFileStore, RetryLayer, Vault};
 
-let s = Stow::open_encrypted("zoet", "user-passphrase")?;
-s.kv().set("playback.volume", &0.85f64)?;
-let vol: Option<f64> = s.kv().get("playback.volume")?;
+let vault = Vault::builder()
+    .passphrase("user-passphrase")
+    .layer(RetryLayer::default())
+    .layer(CacheLayer::default())
+    .open()?;
 
-s.docs().put("notes/welcome", b"# Hello", "text/markdown")?;
-let hash = s.blobs().put(b"cover-image-bytes")?;
+let zoet = vault.scope("zoet");
+let settings = zoet.collection::<f64>("settings").lww();
+settings.put("playback.volume", &0.85).send()?;
+
+let notes = zoet.scope("workspace").collection::<String>("notes").keep_both();
+notes.put("welcome", &"# Hello".to_string()).if_rev(0).send()?;
+
+let mut local = JsonFileStore::<f64>::open("/tmp/zoet-settings.json")?;
+let report = settings.sync(&mut local)?;
+
+let hash = zoet.blobs().put(b"cover-image-bytes")?;
 ```
 
 ### Go
@@ -34,38 +52,41 @@ let hash = s.blobs().put(b"cover-image-bytes")?;
 ```go
 import "github.com/abcdlsj/stow"
 
-s, err := stow.OpenEncrypted("zoet", "user-passphrase")
-_, err = s.KV().Set(ctx, "playback.volume", 0.85)
-var vol float64
-found, err := s.KV().Get(ctx, "playback.volume", &vol)
+vault, err := stow.Open(
+    stow.WithPassphrase("user-passphrase"),
+    stow.WithLayer(stow.RetryLayer(3, 100*time.Millisecond)),
+    stow.WithLayer(stow.CacheLayer(4096)),
+)
+zoet := vault.Scope("zoet")
+settings := stow.NewCollection[float64](zoet, "settings")
+_, err = settings.Put(ctx, "playback.volume", 0.85)
 
-_, err = s.Docs().Put(ctx, "notes/welcome", []byte("# Hello"), "text/markdown")
-hash, err := s.Blobs().Put(ctx, []byte("cover-image-bytes"))
+notes := stow.NewCollection[string](zoet.Scope("workspace"), "notes", stow.WithPolicy(stow.KeepBoth[string]()))
+_, err = notes.Put(ctx, "welcome", "# Hello", stow.WithIfRev[string](0))
+
+local, err := stow.OpenJsonFileStore[float64]("/tmp/zoet-settings.json")
+report, err := settings.Sync(ctx, local)
+
+hash, err := zoet.Blobs().Put(ctx, []byte("cover-image-bytes"))
 ```
 
-## Sidecar Daemon (`stowd`)
+### Sidecar Daemon (`stowd`, JSON-RPC 2.0 v2)
 
-For non-Rust/Go apps (Swift, Tauri, Electron, Flutter, Python, Node), build and spawn the single-binary `stowd` sidecar (`crates/stowd`):
+See [`docs/SIDECAR.md`](docs/SIDECAR.md) for `--stdio`, `--http`, and `--socket` usage.
 
-```bash
-cargo build --release -p stowd
-stowd --stdio --app zoet            # NDJSON JSON-RPC 2.0 over stdin/stdout (default)
-stowd --http 127.0.0.1:0 --app zoet # HTTP/1.1 + Bearer token (prints ready JSON on stdout)
-stowd --socket /tmp/stowd.sock      # Unix Domain Socket + Bearer token
-```
+## Documentation & Verification
 
-See [docs/SIDECAR.md](docs/SIDECAR.md) for the full JSON-RPC 2.0 protocol and CLI flags.
-
-## Wire Specification
-
-See [docs/SPEC.md](docs/SPEC.md) for the `STOW1` envelope format, Vault Profile schema, and storage layout shared identically by the Rust and Go SDKs.
-
-## Development & Tests
+- Wire & Vault Specification: [`docs/SPEC.md`](docs/SPEC.md)
+- Sidecar Protocol v2: [`docs/SIDECAR.md`](docs/SIDECAR.md)
 
 ```bash
-# Rust SDK
+# Rust
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
-# Go SDK
-go test -v ./...
+# Go (includes Rust <-> Go encrypted cross-language interop + race detector)
+gofmt -l .
+go vet ./...
+go test -v -race ./...
 ```

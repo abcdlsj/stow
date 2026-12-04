@@ -1,13 +1,15 @@
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::collection::Entry;
+use crate::driver::local::atomic_write_durable;
 use crate::error::Result;
 
-/// Opaque sync cursor reserved for incremental sync adapters.
+/// Opaque sync cursor storing per-key remote version tokens (ETag / SHA) for
+/// zero-download incremental sync.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Cursor(pub String);
 
@@ -26,6 +28,19 @@ pub trait LocalStore<T> {
     }
 
     fn set_cursor(&mut self, _cursor: Cursor) -> Result<()> {
+        Ok(())
+    }
+
+    /// Optional batching hook called by `Collection::sync` before applying
+    /// multiple local updates. Stores that flush on every write (e.g.
+    /// `JsonFileStore`) defer disk I/O until `commit_batch()` to eliminate
+    /// O(N^2) write amplification.
+    fn begin_batch(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Flushes any deferred mutations started by `begin_batch()`.
+    fn commit_batch(&mut self) -> Result<()> {
         Ok(())
     }
 }
@@ -100,12 +115,21 @@ struct JsonStoreSnapshot<T> {
     entries: BTreeMap<String, Entry<T>>,
 }
 
-/// JSON-file-backed `LocalStore<T>` with atomic write-and-rename persistence.
+#[derive(Serialize)]
+struct JsonStoreSnapshotRef<'a, T> {
+    cursor: &'a Option<Cursor>,
+    entries: &'a BTreeMap<String, Entry<T>>,
+}
+
+/// JSON-file-backed `LocalStore<T>` with cross-process lock, `fsync` atomic
+/// persistence, and batched flush during `Collection::sync`.
 #[derive(Debug)]
 pub struct JsonFileStore<T> {
     path: PathBuf,
     entries: BTreeMap<String, Entry<T>>,
     cursor: Option<Cursor>,
+    in_batch: bool,
+    dirty: bool,
 }
 
 impl<T> JsonFileStore<T>
@@ -116,18 +140,22 @@ where
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         if path.is_file() {
-            let raw = fs::read_to_string(&path)?;
-            let snap: JsonStoreSnapshot<T> = serde_json::from_str(&raw)?;
+            let raw = fs::read(&path)?;
+            let snap: JsonStoreSnapshot<T> = serde_json::from_slice(&raw)?;
             Ok(Self {
                 path,
                 entries: snap.entries,
                 cursor: snap.cursor,
+                in_batch: false,
+                dirty: false,
             })
         } else {
             Ok(Self {
                 path,
                 entries: BTreeMap::new(),
                 cursor: None,
+                in_batch: false,
+                dirty: false,
             })
         }
     }
@@ -136,21 +164,36 @@ where
         &self.path
     }
 
-    fn flush(&self) -> Result<()> {
+    fn flush_now(&mut self) -> Result<()> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let snap = JsonStoreSnapshot {
-            cursor: self.cursor.clone(),
-            entries: self.entries.clone(),
+        let lock_path = self.path.with_extension("lock");
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        lock_file.lock()?;
+
+        let snap = JsonStoreSnapshotRef {
+            cursor: &self.cursor,
+            entries: &self.entries,
         };
-        let body = serde_json::to_vec_pretty(&snap)?;
-        let tmp = self
-            .path
-            .with_extension(format!("tmp.{}", std::process::id()));
-        fs::write(&tmp, body)?;
-        fs::rename(&tmp, &self.path)?;
+        let body = serde_json::to_vec(&snap)?;
+        atomic_write_durable(&self.path, &body)?;
+        self.dirty = false;
         Ok(())
+    }
+
+    fn mark_dirty(&mut self) -> Result<()> {
+        if self.in_batch {
+            self.dirty = true;
+            Ok(())
+        } else {
+            self.flush_now()
+        }
     }
 }
 
@@ -164,12 +207,12 @@ where
 
     fn put(&mut self, entry: Entry<T>) -> Result<()> {
         self.entries.insert(entry.key.clone(), entry);
-        self.flush()
+        self.mark_dirty()
     }
 
     fn remove(&mut self, key: &str) -> Result<()> {
         self.entries.remove(key);
-        self.flush()
+        self.mark_dirty()
     }
 
     fn list(&self) -> Result<Vec<Entry<T>>> {
@@ -182,6 +225,19 @@ where
 
     fn set_cursor(&mut self, cursor: Cursor) -> Result<()> {
         self.cursor = Some(cursor);
-        self.flush()
+        self.mark_dirty()
+    }
+
+    fn begin_batch(&mut self) -> Result<()> {
+        self.in_batch = true;
+        Ok(())
+    }
+
+    fn commit_batch(&mut self) -> Result<()> {
+        self.in_batch = false;
+        if self.dirty {
+            self.flush_now()?;
+        }
+        Ok(())
     }
 }

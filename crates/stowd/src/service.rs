@@ -8,28 +8,59 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use stow::onboard::{cloudflare_r2_token_url, DevicePollStatus, GitHubDeviceFlow};
 use stow::profile::{BackendConfig, VaultProfile};
-use stow::{Entry, LocalStore, MemoryStore, PutOutcome, Scope, Vault};
+use stow::{Cursor, Entry, LocalStore, MemoryStore, Policy, PutOutcome, RetryLayer, Scope, Vault};
 
 use crate::protocol::{RpcError, RpcRequest, RpcResponse, JSONRPC_VERSION};
 
+pub const PROTOCOL_VERSION: u32 = 2;
+
+/// Scope selector accepted by v2 RPC methods:
+/// - string: `"zoet"` or `"zoet/playlists"`
+/// - array: `["zoet", "playlists"]`
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum ScopeParam {
+    Single(String),
+    Segments(Vec<String>),
+}
+
+impl ScopeParam {
+    fn into_segments(self) -> Vec<String> {
+        match self {
+            Self::Single(s) => s
+                .split('/')
+                .map(str::trim)
+                .filter(|seg| !seg.is_empty())
+                .map(String::from)
+                .collect(),
+            Self::Segments(v) => v,
+        }
+    }
+}
+
 struct UnlockedSession {
     vault: Vault,
-    open_apps: BTreeSet<String>,
+    open_scopes: BTreeSet<String>,
 }
 
 impl UnlockedSession {
-    fn scope(&mut self, app_id: &str) -> Result<Scope, RpcError> {
-        let scope = self.vault.scope(app_id);
-        // Validate app_id eagerly so invalid scope names fail immediately.
-        scope.path().map_err(RpcError::from_stow)?;
-        self.open_apps.insert(app_id.to_string());
+    fn resolve_scope(&mut self, segments: &[String]) -> Result<Scope, RpcError> {
+        let Some((first, rest)) = segments.split_first() else {
+            return Err(RpcError::invalid_params("scope must not be empty"));
+        };
+        let mut scope = self.vault.scope(first);
+        for seg in rest {
+            scope = scope.scope(seg);
+        }
+        let path = scope.path().map_err(RpcError::from_stow)?;
+        self.open_scopes.insert(path);
         Ok(scope)
     }
 }
 
 struct SessionState {
     vault_path: Option<PathBuf>,
-    default_app_id: Option<String>,
+    default_scope: Option<String>,
     unlocked: Option<UnlockedSession>,
 }
 
@@ -39,11 +70,11 @@ pub struct SidecarService {
 }
 
 impl SidecarService {
-    pub fn new(vault_path: Option<PathBuf>, default_app_id: Option<String>) -> Self {
+    pub fn new(vault_path: Option<PathBuf>, default_scope: Option<String>) -> Self {
         Self {
             state: Mutex::new(SessionState {
                 vault_path,
-                default_app_id,
+                default_scope,
                 unlocked: None,
             }),
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -64,17 +95,13 @@ impl SidecarService {
 
     /// Attempts to unlock the configured vault at startup (e.g., via `--passphrase-env`).
     pub fn unlock_at_startup(&self, passphrase: Option<&str>) -> Result<(), RpcError> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let path = resolve_vault_path(st.vault_path.as_ref());
         let profile = VaultProfile::load_from(&path).map_err(RpcError::from_stow)?;
-        let mut builder = Vault::builder().profile(profile);
-        if let Some(pass) = passphrase {
-            builder = builder.passphrase(pass);
-        }
-        let vault = builder.open().map_err(RpcError::from_stow)?;
+        let vault = open_vault_with_defaults(profile, passphrase)?;
         st.unlocked = Some(UnlockedSession {
             vault,
-            open_apps: BTreeSet::new(),
+            open_scopes: BTreeSet::new(),
         });
         Ok(())
     }
@@ -108,6 +135,7 @@ impl SidecarService {
             // Lifecycle
             "ping" => Ok(json!({
                 "pong": true,
+                "protocol_version": PROTOCOL_VERSION,
                 "version": env!("CARGO_PKG_VERSION"),
                 "pid": std::process::id(),
             })),
@@ -121,7 +149,7 @@ impl SidecarService {
             "vault.discover" => self.handle_vault_discover(params),
             "vault.open" | "vault.unlock" => self.handle_vault_open(params),
             "vault.lock" => {
-                let mut st = self.state.lock().unwrap();
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.unlocked = None;
                 Ok(json!({ "locked": true }))
             }
@@ -134,51 +162,47 @@ impl SidecarService {
             "onboard.r2.token_url" => Ok(json!({ "url": cloudflare_r2_token_url() })),
             "onboard.r2.provision" => self.handle_onboard_r2_provision(params),
 
-            // KV
-            "kv.get" => self.handle_kv_get(params),
-            "kv.set" => self.handle_kv_set(params),
-            "kv.delete" => self.handle_kv_delete(params),
-            "kv.list" => self.handle_kv_list(params),
-            "kv.sync_map" => self.handle_kv_sync_map(params),
+            // Unified Collection verbs
+            "collection.get" => self.handle_collection_get(params),
+            "collection.put" => self.handle_collection_put(params),
+            "collection.delete" => self.handle_collection_delete(params),
+            "collection.list" => self.handle_collection_list(params),
+            "collection.sync" => self.handle_collection_sync(params),
 
-            // Docs
-            "docs.get" => self.handle_docs_get(params),
-            "docs.put" => self.handle_docs_put(params),
-            "docs.put_checked" => self.handle_docs_put_checked(params),
-            "docs.delete" => self.handle_docs_delete(params),
-            "docs.list" => self.handle_docs_list(params),
-
-            // Blobs
+            // Content-addressed Blobs
             "blobs.put" => self.handle_blobs_put(params),
             "blobs.get" => self.handle_blobs_get(params),
             "blobs.exists" => self.handle_blobs_exists(params),
             "blobs.delete" => self.handle_blobs_delete(params),
+            "blobs.list" => self.handle_blobs_list(params),
 
             other => Err(RpcError::method_not_found(other)),
         }
     }
 
     fn handle_status(&self) -> Result<Value, RpcError> {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let path = resolve_vault_path(st.vault_path.as_ref());
         let configured = path.is_file();
         if let Some(ref sess) = st.unlocked {
-            let open_apps: Vec<&str> = sess.open_apps.iter().map(String::as_str).collect();
+            let open_scopes: Vec<&str> = sess.open_scopes.iter().map(String::as_str).collect();
             Ok(json!({
+                "protocol_version": PROTOCOL_VERSION,
                 "vault_configured": configured,
                 "vault_path": path.display().to_string(),
                 "unlocked": true,
-                "default_app_id": st.default_app_id,
-                "open_apps": open_apps,
+                "default_scope": st.default_scope,
+                "open_scopes": open_scopes,
                 "profile": summarize_profile(sess.vault.profile()),
             }))
         } else {
             Ok(json!({
+                "protocol_version": PROTOCOL_VERSION,
                 "vault_configured": configured,
                 "vault_path": path.display().to_string(),
                 "unlocked": false,
-                "default_app_id": st.default_app_id,
-                "open_apps": [],
+                "default_scope": st.default_scope,
+                "open_scopes": [],
                 "profile": Value::Null,
             }))
         }
@@ -190,11 +214,12 @@ impl SidecarService {
             vault_path: Option<String>,
         }
         let p: Params = parse_optional_params(params)?;
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let path = p
             .vault_path
             .map(PathBuf::from)
             .unwrap_or_else(|| resolve_vault_path(st.vault_path.as_ref()));
+        drop(st);
         if !path.is_file() {
             return Ok(json!({
                 "configured": false,
@@ -215,36 +240,41 @@ impl SidecarService {
         struct Params {
             passphrase: Option<String>,
             vault_path: Option<String>,
-            default_app_id: Option<String>,
+            default_scope: Option<String>,
         }
         let p: Params = parse_optional_params(params)?;
-        let mut st = self.state.lock().unwrap();
-        if let Some(vp) = p.vault_path {
-            st.vault_path = Some(PathBuf::from(vp));
-        }
-        if let Some(app_id) = p.default_app_id {
-            st.default_app_id = Some(app_id);
-        }
-        let path = resolve_vault_path(st.vault_path.as_ref());
+        let (path, default_scope) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(vp) = p.vault_path {
+                st.vault_path = Some(PathBuf::from(vp));
+            }
+            if let Some(scope) = p.default_scope {
+                st.default_scope = Some(scope);
+            }
+            (
+                resolve_vault_path(st.vault_path.as_ref()),
+                st.default_scope.clone(),
+            )
+        };
+
         if !path.is_file() {
             return Err(RpcError::from_stow(stow::error::Error::VaultNotConfigured(
                 path.display().to_string(),
             )));
         }
         let profile = VaultProfile::load_from(&path).map_err(RpcError::from_stow)?;
-        let mut builder = Vault::builder().profile(profile.clone());
-        if let Some(pass) = p.passphrase {
-            builder = builder.passphrase(pass);
-        }
-        let vault = builder.open().map_err(RpcError::from_stow)?;
+        let vault = open_vault_with_defaults(profile.clone(), p.passphrase.as_deref())?;
+
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.unlocked = Some(UnlockedSession {
             vault,
-            open_apps: BTreeSet::new(),
+            open_scopes: BTreeSet::new(),
         });
         Ok(json!({
+            "protocol_version": PROTOCOL_VERSION,
             "unlocked": true,
             "vault_path": path.display().to_string(),
-            "default_app_id": st.default_app_id,
+            "default_scope": default_scope,
             "profile": summarize_profile(&profile),
         }))
     }
@@ -366,7 +396,7 @@ impl SidecarService {
         save_as_default: bool,
         auto_unlock: bool,
     ) -> Result<Value, RpcError> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let saved_path = if save_as_default {
             let path = resolve_vault_path(st.vault_path.as_ref());
             profile.save_to(&path).map_err(RpcError::from_stow)?;
@@ -376,14 +406,10 @@ impl SidecarService {
         };
         let mut unlocked = false;
         if auto_unlock {
-            let mut builder = Vault::builder().profile(profile.clone());
-            if let Some(pass) = passphrase {
-                builder = builder.passphrase(pass);
-            }
-            let vault = builder.open().map_err(RpcError::from_stow)?;
+            let vault = open_vault_with_defaults(profile.clone(), passphrase)?;
             st.unlocked = Some(UnlockedSession {
                 vault,
-                open_apps: BTreeSet::new(),
+                open_scopes: BTreeSet::new(),
             });
             unlocked = true;
         }
@@ -394,253 +420,165 @@ impl SidecarService {
         }))
     }
 
-    fn with_scope<F, T>(&self, app_id_param: Option<String>, f: F) -> Result<T, RpcError>
-    where
-        F: FnOnce(&Scope) -> Result<T, RpcError>,
-    {
-        let mut st = self.state.lock().unwrap();
-        let app_id = app_id_param
-            .or_else(|| st.default_app_id.clone())
-            .ok_or_else(|| {
-                RpcError::invalid_params("missing app_id (pass params.app_id or start with --app)")
-            })?;
+    /// Resolves a `Scope` and releases the session `Mutex` immediately so all
+    /// subsequent storage / network I/O executes concurrently across requests.
+    fn acquire_scope(&self, scope_param: Option<ScopeParam>) -> Result<Scope, RpcError> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let segments = match scope_param {
+            Some(sp) => sp.into_segments(),
+            None => match st.default_scope.as_deref() {
+                Some(s) => ScopeParam::Single(s.to_string()).into_segments(),
+                None => {
+                    return Err(RpcError::invalid_params(
+                        "missing scope (pass params.scope or start with --app)",
+                    ));
+                }
+            },
+        };
         let sess = st.unlocked.as_mut().ok_or_else(RpcError::vault_locked)?;
-        let scope = sess.scope(&app_id)?;
-        f(&scope)
+        sess.resolve_scope(&segments)
     }
 
-    // ---- KV (bridged onto Collection<Value>("kv") until Step 2 RPC v2) ----
+    // ---- Collection (v2) ----
 
-    fn handle_kv_get(&self, params: Value) -> Result<Value, RpcError> {
+    fn handle_collection_get(&self, params: Value) -> Result<Value, RpcError> {
         #[derive(Deserialize)]
         struct Params {
-            app_id: Option<String>,
+            scope: Option<ScopeParam>,
+            collection: String,
             key: String,
         }
         let p: Params = parse_params(params)?;
-        self.with_scope(p.app_id, |s| {
-            let rec = s
-                .collection::<Value>("kv")
-                .lww()
-                .get(&p.key)
-                .map_err(RpcError::from_stow)?;
-            match rec {
-                Some(r) => Ok(json!({
-                    "found": true,
-                    "value": r.value,
-                    "record": r,
-                })),
-                None => Ok(json!({
-                    "found": false,
-                    "value": Value::Null,
-                    "record": Value::Null,
-                })),
-            }
-        })
+        let scope = self.acquire_scope(p.scope)?;
+        let entry = scope
+            .collection::<Value>(&p.collection)
+            .get(&p.key)
+            .map_err(RpcError::from_stow)?;
+        match entry {
+            Some(e) => Ok(json!({
+                "found": true,
+                "entry": e,
+            })),
+            None => Ok(json!({
+                "found": false,
+                "entry": Value::Null,
+            })),
+        }
     }
 
-    fn handle_kv_set(&self, params: Value) -> Result<Value, RpcError> {
+    fn handle_collection_put(&self, params: Value) -> Result<Value, RpcError> {
         #[derive(Deserialize)]
         struct Params {
-            app_id: Option<String>,
+            scope: Option<ScopeParam>,
+            collection: String,
             key: String,
             value: Value,
+            policy: Option<String>,
+            if_rev: Option<u64>,
             updated_at_ms: Option<u64>,
         }
         let p: Params = parse_params(params)?;
-        self.with_scope(p.app_id, |s| {
-            let col = s.collection::<Value>("kv").lww();
-            let mut req = col.put(&p.key, &p.value);
-            if let Some(ts) = p.updated_at_ms {
-                req = req.timestamp(ts);
-            }
-            let outcome = req.send().map_err(RpcError::from_stow)?;
-            serde_json::to_value(outcome.entry())
-                .map_err(|e| RpcError::invalid_params(e.to_string()))
-        })
+        let policy = parse_policy(p.policy.as_deref())?;
+        let scope = self.acquire_scope(p.scope)?;
+        let col = scope.collection::<Value>(&p.collection).with_policy(policy);
+        let mut req = col.put(&p.key, &p.value);
+        if let Some(rev) = p.if_rev {
+            req = req.if_rev(rev);
+        }
+        if let Some(ts) = p.updated_at_ms {
+            req = req.timestamp(ts);
+        }
+        let outcome = req.send().map_err(RpcError::from_stow)?;
+        match outcome {
+            PutOutcome::Saved(entry) => Ok(json!({
+                "outcome": "saved",
+                "entry": entry,
+            })),
+            PutOutcome::Skipped { remote } => Ok(json!({
+                "outcome": "skipped",
+                "remote": remote,
+            })),
+            PutOutcome::Conflict {
+                remote,
+                conflict_entry,
+            } => Ok(json!({
+                "outcome": "conflict",
+                "remote": remote,
+                "conflict_entry": conflict_entry,
+            })),
+        }
     }
 
-    fn handle_kv_delete(&self, params: Value) -> Result<Value, RpcError> {
+    fn handle_collection_delete(&self, params: Value) -> Result<Value, RpcError> {
         #[derive(Deserialize)]
         struct Params {
-            app_id: Option<String>,
+            scope: Option<ScopeParam>,
+            collection: String,
             key: String,
+            updated_at_ms: Option<u64>,
         }
         let p: Params = parse_params(params)?;
-        self.with_scope(p.app_id, |s| {
-            s.collection::<Value>("kv")
-                .delete(&p.key)
-                .map_err(RpcError::from_stow)?;
-            Ok(json!({ "key": p.key, "deleted": true }))
-        })
-    }
-
-    fn handle_kv_list(&self, params: Value) -> Result<Value, RpcError> {
-        #[derive(Default, Deserialize)]
-        struct Params {
-            app_id: Option<String>,
+        let scope = self.acquire_scope(p.scope)?;
+        let col = scope.collection::<Value>(&p.collection);
+        match p.updated_at_ms {
+            Some(ts) => col.delete_at(&p.key, ts).map_err(RpcError::from_stow)?,
+            None => col.delete(&p.key).map_err(RpcError::from_stow)?,
         }
-        let p: Params = parse_optional_params(params)?;
-        self.with_scope(p.app_id, |s| {
-            let records = s
-                .collection::<Value>("kv")
-                .list()
-                .map_err(RpcError::from_stow)?;
-            Ok(json!({ "records": records }))
-        })
+        Ok(json!({ "key": p.key, "deleted": true }))
     }
 
-    fn handle_kv_sync_map(&self, params: Value) -> Result<Value, RpcError> {
+    fn handle_collection_list(&self, params: Value) -> Result<Value, RpcError> {
         #[derive(Deserialize)]
         struct Params {
-            app_id: Option<String>,
+            scope: Option<ScopeParam>,
+            collection: String,
+        }
+        let p: Params = parse_params(params)?;
+        let scope = self.acquire_scope(p.scope)?;
+        let entries = scope
+            .collection::<Value>(&p.collection)
+            .list()
+            .map_err(RpcError::from_stow)?;
+        Ok(json!({ "entries": entries }))
+    }
+
+    fn handle_collection_sync(&self, params: Value) -> Result<Value, RpcError> {
+        #[derive(Deserialize)]
+        struct Params {
+            scope: Option<ScopeParam>,
+            collection: String,
+            policy: Option<String>,
             #[serde(default)]
             local: BTreeMap<String, Entry<Value>>,
+            cursor: Option<String>,
         }
         let p: Params = parse_params(params)?;
-        self.with_scope(p.app_id, |s| {
-            let mut store = MemoryStore::new();
-            for entry in p.local.into_values() {
-                store.insert(entry);
-            }
-            let report = s
-                .collection::<Value>("kv")
-                .lww()
-                .sync(&mut store)
-                .map_err(RpcError::from_stow)?;
-            let merged: BTreeMap<String, Entry<Value>> = store
-                .list()
-                .map_err(RpcError::from_stow)?
-                .into_iter()
-                .map(|e| (e.key.clone(), e))
-                .collect();
-            Ok(json!({
-                "report": report,
-                "merged": merged,
-            }))
-        })
-    }
-
-    // ---- Docs (bridged onto Collection<Value>("docs").keep_both() until Step 2 RPC v2) ----
-
-    fn handle_docs_get(&self, params: Value) -> Result<Value, RpcError> {
-        #[derive(Deserialize)]
-        struct Params {
-            app_id: Option<String>,
-            id: String,
+        let policy = parse_policy(p.policy.as_deref())?;
+        let scope = self.acquire_scope(p.scope)?;
+        let mut store = MemoryStore::new();
+        for entry in p.local.into_values() {
+            store.insert(entry);
         }
-        let p: Params = parse_params(params)?;
-        self.with_scope(p.app_id, |s| {
-            let entry = s
-                .collection::<Value>("docs")
-                .get(&p.id)
-                .map_err(RpcError::from_stow)?;
-            let doc = entry.map(entry_to_legacy_doc_json);
-            Ok(json!({
-                "found": doc.is_some(),
-                "doc": doc,
-            }))
-        })
-    }
-
-    fn handle_docs_put(&self, params: Value) -> Result<Value, RpcError> {
-        #[derive(Deserialize)]
-        struct Params {
-            app_id: Option<String>,
-            id: String,
-            content_b64: Option<String>,
-            content_utf8: Option<String>,
-            content_type: Option<String>,
+        if let Some(cur) = p.cursor {
+            store.set_cursor(Cursor(cur)).map_err(RpcError::from_stow)?;
         }
-        let p: Params = parse_params(params)?;
-        let (bytes, ct) = decode_doc_content(p.content_b64, p.content_utf8, p.content_type)?;
-        let payload = json!({
-            "content_type": ct,
-            "content_b64": B64.encode(&bytes),
-        });
-        self.with_scope(p.app_id, |s| {
-            let outcome = s
-                .collection::<Value>("docs")
-                .keep_both()
-                .put(&p.id, &payload)
-                .send()
-                .map_err(RpcError::from_stow)?;
-            Ok(entry_to_legacy_doc_json(outcome.entry().clone()))
-        })
-    }
-
-    fn handle_docs_put_checked(&self, params: Value) -> Result<Value, RpcError> {
-        #[derive(Deserialize)]
-        struct Params {
-            app_id: Option<String>,
-            id: String,
-            base_rev: u64,
-            content_b64: Option<String>,
-            content_utf8: Option<String>,
-            content_type: Option<String>,
-        }
-        let p: Params = parse_params(params)?;
-        let (bytes, ct) = decode_doc_content(p.content_b64, p.content_utf8, p.content_type)?;
-        let payload = json!({
-            "content_type": ct,
-            "content_b64": B64.encode(&bytes),
-        });
-        self.with_scope(p.app_id, |s| {
-            let outcome = s
-                .collection::<Value>("docs")
-                .keep_both()
-                .put(&p.id, &payload)
-                .if_rev(p.base_rev)
-                .send()
-                .map_err(RpcError::from_stow)?;
-            match outcome {
-                PutOutcome::Saved(entry) | PutOutcome::Skipped { remote: entry } => Ok(json!({
-                    "outcome": "saved",
-                    "doc": entry_to_legacy_doc_json(entry),
-                })),
-                PutOutcome::Conflict {
-                    remote,
-                    conflict_entry,
-                } => Ok(json!({
-                    "outcome": "conflict",
-                    "remote": entry_to_legacy_doc_json(remote),
-                    "conflict_doc": entry_to_legacy_doc_json(conflict_entry),
-                })),
-            }
-        })
-    }
-
-    fn handle_docs_delete(&self, params: Value) -> Result<Value, RpcError> {
-        #[derive(Deserialize)]
-        struct Params {
-            app_id: Option<String>,
-            id: String,
-        }
-        let p: Params = parse_params(params)?;
-        self.with_scope(p.app_id, |s| {
-            s.collection::<Value>("docs")
-                .delete(&p.id)
-                .map_err(RpcError::from_stow)?;
-            Ok(json!({ "deleted": true }))
-        })
-    }
-
-    fn handle_docs_list(&self, params: Value) -> Result<Value, RpcError> {
-        #[derive(Default, Deserialize)]
-        struct Params {
-            app_id: Option<String>,
-        }
-        let p: Params = parse_optional_params(params)?;
-        self.with_scope(p.app_id, |s| {
-            let ids: Vec<String> = s
-                .collection::<Value>("docs")
-                .list()
-                .map_err(RpcError::from_stow)?
-                .into_iter()
-                .map(|e| e.key)
-                .collect();
-            Ok(json!({ "ids": ids }))
-        })
+        let report = scope
+            .collection::<Value>(&p.collection)
+            .with_policy(policy)
+            .sync(&mut store)
+            .map_err(RpcError::from_stow)?;
+        let merged: BTreeMap<String, Entry<Value>> = store
+            .list()
+            .map_err(RpcError::from_stow)?
+            .into_iter()
+            .map(|e| (e.key.clone(), e))
+            .collect();
+        let next_cursor = store.cursor().map_err(RpcError::from_stow)?.map(|c| c.0);
+        Ok(json!({
+            "report": report,
+            "merged": merged,
+            "cursor": next_cursor,
+        }))
     }
 
     // ---- Blobs ----
@@ -648,86 +586,91 @@ impl SidecarService {
     fn handle_blobs_put(&self, params: Value) -> Result<Value, RpcError> {
         #[derive(Deserialize)]
         struct Params {
-            app_id: Option<String>,
+            scope: Option<ScopeParam>,
             data_b64: String,
         }
         let p: Params = parse_params(params)?;
         let data = B64
             .decode(&p.data_b64)
             .map_err(|e| RpcError::invalid_params(format!("invalid data_b64: {e}")))?;
-        self.with_scope(p.app_id, |s| {
-            let hash = s.blobs().put(&data).map_err(RpcError::from_stow)?;
-            Ok(json!({ "hash": hash }))
-        })
+        let scope = self.acquire_scope(p.scope)?;
+        let hash = scope.blobs().put(&data).map_err(RpcError::from_stow)?;
+        Ok(json!({ "hash": hash }))
     }
 
     fn handle_blobs_get(&self, params: Value) -> Result<Value, RpcError> {
         #[derive(Deserialize)]
         struct Params {
-            app_id: Option<String>,
+            scope: Option<ScopeParam>,
             hash: String,
         }
         let p: Params = parse_params(params)?;
-        self.with_scope(p.app_id, |s| {
-            let data = s.blobs().get(&p.hash).map_err(RpcError::from_stow)?;
-            Ok(json!({
-                "found": data.is_some(),
-                "data_b64": data.map(|b| B64.encode(b)),
-            }))
-        })
+        let scope = self.acquire_scope(p.scope)?;
+        let data = scope.blobs().get(&p.hash).map_err(RpcError::from_stow)?;
+        Ok(json!({
+            "found": data.is_some(),
+            "data_b64": data.map(|b| B64.encode(b)),
+        }))
     }
 
     fn handle_blobs_exists(&self, params: Value) -> Result<Value, RpcError> {
         #[derive(Deserialize)]
         struct Params {
-            app_id: Option<String>,
+            scope: Option<ScopeParam>,
             hash: String,
         }
         let p: Params = parse_params(params)?;
-        self.with_scope(p.app_id, |s| {
-            let exists = s.blobs().exists(&p.hash).map_err(RpcError::from_stow)?;
-            Ok(json!({ "exists": exists }))
-        })
+        let scope = self.acquire_scope(p.scope)?;
+        let exists = scope.blobs().exists(&p.hash).map_err(RpcError::from_stow)?;
+        Ok(json!({ "exists": exists }))
     }
 
     fn handle_blobs_delete(&self, params: Value) -> Result<Value, RpcError> {
         #[derive(Deserialize)]
         struct Params {
-            app_id: Option<String>,
+            scope: Option<ScopeParam>,
             hash: String,
         }
         let p: Params = parse_params(params)?;
-        self.with_scope(p.app_id, |s| {
-            s.blobs().delete(&p.hash).map_err(RpcError::from_stow)?;
-            Ok(json!({ "deleted": true }))
-        })
+        let scope = self.acquire_scope(p.scope)?;
+        scope.blobs().delete(&p.hash).map_err(RpcError::from_stow)?;
+        Ok(json!({ "deleted": true }))
+    }
+
+    fn handle_blobs_list(&self, params: Value) -> Result<Value, RpcError> {
+        #[derive(Default, Deserialize)]
+        struct Params {
+            scope: Option<ScopeParam>,
+        }
+        let p: Params = parse_optional_params(params)?;
+        let scope = self.acquire_scope(p.scope)?;
+        let hashes = scope.blobs().list().map_err(RpcError::from_stow)?;
+        Ok(json!({ "hashes": hashes }))
     }
 }
 
-fn entry_to_legacy_doc_json(entry: Entry<Value>) -> Value {
-    let content_type = entry
-        .value
-        .get("content_type")
-        .and_then(Value::as_str)
-        .unwrap_or("text/plain; charset=utf-8")
-        .to_string();
-    let content_b64 = entry
-        .value
-        .get("content_b64")
-        .and_then(Value::as_str)
-        .map(String::from)
-        .unwrap_or_else(|| match &entry.value {
-            Value::String(s) => B64.encode(s.as_bytes()),
-            other => B64.encode(other.to_string().as_bytes()),
-        });
-    json!({
-        "id": entry.key,
-        "rev": entry.rev,
-        "updated_at_ms": entry.updated_at_ms,
-        "device_id": entry.device_id,
-        "content_type": content_type,
-        "content_b64": content_b64,
-    })
+fn open_vault_with_defaults(
+    profile: VaultProfile,
+    passphrase: Option<&str>,
+) -> Result<Vault, RpcError> {
+    let mut builder = Vault::builder()
+        .profile(profile)
+        .layer(RetryLayer::default());
+    if let Some(pass) = passphrase {
+        builder = builder.passphrase(pass);
+    }
+    builder.open().map_err(RpcError::from_stow)
+}
+
+fn parse_policy(raw: Option<&str>) -> Result<Policy<Value>, RpcError> {
+    match raw.unwrap_or("lww") {
+        "lww" => Ok(Policy::Lww),
+        "keep_both" => Ok(Policy::KeepBoth),
+        "fail" => Ok(Policy::Fail),
+        other => Err(RpcError::invalid_params(format!(
+            "unsupported policy: {other} (expected lww, keep_both, or fail)"
+        ))),
+    }
 }
 
 fn default_true() -> bool {
@@ -753,32 +696,6 @@ fn parse_optional_params<T: Default + for<'de> Deserialize<'de>>(
     serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))
 }
 
-fn decode_doc_content(
-    content_b64: Option<String>,
-    content_utf8: Option<String>,
-    content_type: Option<String>,
-) -> Result<(Vec<u8>, String), RpcError> {
-    match (content_b64, content_utf8) {
-        (Some(b64), None) => {
-            let bytes = B64
-                .decode(&b64)
-                .map_err(|e| RpcError::invalid_params(format!("invalid content_b64: {e}")))?;
-            let ct = content_type.unwrap_or_else(|| "application/octet-stream".to_string());
-            Ok((bytes, ct))
-        }
-        (None, Some(utf8)) => {
-            let ct = content_type.unwrap_or_else(|| "text/plain; charset=utf-8".to_string());
-            Ok((utf8.into_bytes(), ct))
-        }
-        (Some(_), Some(_)) => Err(RpcError::invalid_params(
-            "provide either content_b64 or content_utf8, not both",
-        )),
-        (None, None) => Err(RpcError::invalid_params(
-            "missing document content (provide content_b64 or content_utf8)",
-        )),
-    }
-}
-
 /// Returns a secret-free summary of a `VaultProfile` safe to expose over RPC.
 fn summarize_profile(profile: &VaultProfile) -> Value {
     let (backend_type, backend_target) = match &profile.backend {
@@ -799,7 +716,6 @@ fn summarize_profile(profile: &VaultProfile) -> Value {
         "device_id": profile.device_id,
         "backend_type": backend_type,
         "backend_target": backend_target,
-        "encrypted": profile.encryption.mode != "none" && !profile.encryption.mode.is_empty(),
-        "encryption_mode": profile.encryption.mode,
+        "encrypted": profile.encryption.mode != "none",
     })
 }

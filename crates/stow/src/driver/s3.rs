@@ -4,7 +4,7 @@ use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 
 use crate::driver::local::hex_lower;
-use crate::driver::{PutCondition, StorageDriver, StoredObject};
+use crate::driver::{ObjectMeta, PutCondition, StorageDriver, StoredObject};
 use crate::error::{Error, Result};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -227,6 +227,37 @@ impl StorageDriver for S3Driver {
         }))
     }
 
+    fn head(&self, path: &str) -> Result<Option<String>> {
+        let key = self.full_key(path);
+        let (url, host, uri, query) = self.build_url_and_canonical(Some(&key), &[])?;
+        let headers = self.sign_headers("HEAD", &host, &uri, &query, &[], &[]);
+
+        let mut req = self.agent.head(&url);
+        for (k, v) in headers {
+            req = req.header(&k, &v);
+        }
+        let mut resp = req.call().map_err(|e| Error::Transport(e.to_string()))?;
+        let status = resp.status().as_u16();
+        if status == 404 {
+            return Ok(None);
+        }
+        if !(200..300).contains(&status) {
+            let body = resp.body_mut().read_to_string().unwrap_or_default();
+            return Err(Error::Http {
+                status,
+                message: body,
+            });
+        }
+        let etag = resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .trim_matches('"')
+            .to_string();
+        Ok(Some(etag))
+    }
+
     fn put(&self, path: &str, data: &[u8], cond: PutCondition<'_>) -> Result<String> {
         let key = self.full_key(path);
         let (url, host, uri, query) = self.build_url_and_canonical(Some(&key), &[])?;
@@ -293,6 +324,14 @@ impl StorageDriver for S3Driver {
     }
 
     fn list(&self, prefix: &str) -> Result<Vec<String>> {
+        Ok(self
+            .list_meta(prefix)?
+            .into_iter()
+            .map(|m| m.path)
+            .collect())
+    }
+
+    fn list_meta(&self, prefix: &str) -> Result<Vec<ObjectMeta>> {
         let full_prefix = self.full_key(prefix);
         let mut results = Vec::new();
         let mut continuation: Option<String> = None;
@@ -322,8 +361,18 @@ impl StorageDriver for S3Driver {
                 });
             }
 
-            for key in extract_xml_tags(&body, "Key") {
-                results.push(self.strip_prefix(&xml_unescape(&key)));
+            for block in extract_xml_tags(&body, "Contents") {
+                if let Some(key) = extract_xml_tags(&block, "Key").into_iter().next() {
+                    let version = extract_xml_tags(&block, "ETag")
+                        .into_iter()
+                        .next()
+                        .map(|e| xml_unescape(&e).trim_matches('"').to_string())
+                        .filter(|e| !e.is_empty());
+                    results.push(ObjectMeta {
+                        path: self.strip_prefix(&xml_unescape(&key)),
+                        version,
+                    });
+                }
             }
             let truncated = extract_xml_tags(&body, "IsTruncated")
                 .first()
@@ -341,7 +390,7 @@ impl StorageDriver for S3Driver {
                 break;
             }
         }
-        results.sort();
+        results.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(results)
     }
 }

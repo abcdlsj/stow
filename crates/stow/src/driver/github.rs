@@ -2,7 +2,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::driver::{PutCondition, StorageDriver, StoredObject};
+use crate::driver::{ObjectMeta, PutCondition, StorageDriver, StoredObject};
 use crate::error::{Error, Result};
 
 const DEFAULT_API_BASE: &str = "https://api.github.com";
@@ -49,6 +49,8 @@ struct TreeEntry {
     path: String,
     #[serde(rename = "type")]
     kind: String,
+    #[serde(default)]
+    sha: String,
 }
 
 impl GitHubDriver {
@@ -156,12 +158,7 @@ impl StorageDriver for GitHubDriver {
         let full = self.full_path(path);
         let existing_sha = match cond {
             PutCondition::IfMatch(sha) => Some(sha.to_string()),
-            PutCondition::IfAbsent => {
-                if self.get(path)?.is_some() {
-                    return Err(Error::PreconditionFailed(path.to_string()));
-                }
-                None
-            }
+            PutCondition::IfAbsent => None,
             PutCondition::Always => self.get(path)?.map(|obj| obj.version),
         };
 
@@ -232,6 +229,14 @@ impl StorageDriver for GitHubDriver {
     }
 
     fn list(&self, prefix: &str) -> Result<Vec<String>> {
+        Ok(self
+            .list_meta(prefix)?
+            .into_iter()
+            .map(|m| m.path)
+            .collect())
+    }
+
+    fn list_meta(&self, prefix: &str) -> Result<Vec<ObjectMeta>> {
         let full_prefix = self.full_path(prefix);
         let url = format!(
             "{}/repos/{}/{}/git/trees/{}?recursive=1",
@@ -261,13 +266,16 @@ impl StorageDriver for GitHubDriver {
             });
         }
         let parsed: TreeResponse = serde_json::from_str(&body)?;
-        let mut out: Vec<String> = parsed
+        let mut out: Vec<ObjectMeta> = parsed
             .tree
             .into_iter()
             .filter(|e| e.kind == "blob" && e.path.starts_with(&full_prefix))
-            .map(|e| self.strip_prefix(&e.path))
+            .map(|e| ObjectMeta {
+                path: self.strip_prefix(&e.path),
+                version: if e.sha.is_empty() { None } else { Some(e.sha) },
+            })
             .collect();
-        out.sort();
+        out.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(out)
     }
 }

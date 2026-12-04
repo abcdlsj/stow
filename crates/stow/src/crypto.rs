@@ -1,7 +1,7 @@
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use chacha20poly1305::{
-    aead::{Aead, KeyInit, Payload},
+    aead::{AeadInPlace, KeyInit},
     XChaCha20Poly1305, XNonce,
 };
 use rand::RngCore;
@@ -10,6 +10,8 @@ use crate::error::{Error, Result};
 
 pub const ENVELOPE_MAGIC: &[u8; 5] = b"STOW1";
 pub const NONCE_LEN: usize = 24;
+pub const TAG_LEN: usize = 16;
+pub const HEADER_LEN: usize = ENVELOPE_MAGIC.len() + NONCE_LEN;
 pub const SALT_LEN: usize = 16;
 pub const KEY_LEN: usize = 32;
 pub const KEY_CHECK_PLAINTEXT: &[u8] = b"stow-key-check-v1";
@@ -23,52 +25,48 @@ pub const ARGON2_PARALLELISM: u32 = 1;
 #[derive(Clone)]
 pub enum Cipher {
     None,
-    XChaCha20Poly1305([u8; KEY_LEN]),
+    XChaCha20Poly1305(Box<XChaCha20Poly1305>),
 }
 
 impl Cipher {
     pub fn from_passphrase(passphrase: &str, salt: &[u8]) -> Result<Self> {
         let key = derive_key(passphrase, salt)?;
-        Ok(Self::XChaCha20Poly1305(key))
+        Ok(Self::from_raw_key(key))
     }
 
     pub fn from_raw_key(key: [u8; KEY_LEN]) -> Self {
-        Self::XChaCha20Poly1305(key)
+        Self::XChaCha20Poly1305(Box::new(XChaCha20Poly1305::new((&key).into())))
     }
 
     pub fn is_encrypted(&self) -> bool {
         matches!(self, Self::XChaCha20Poly1305(_))
     }
 
+    /// Encrypts `plaintext` into a single pre-sized `STOW1` envelope buffer using
+    /// in-place AEAD (zero intermediate ciphertext allocation).
     pub fn seal(&self, aad_path: &str, plaintext: &[u8]) -> Result<Vec<u8>> {
         match self {
             Self::None => Ok(plaintext.to_vec()),
-            Self::XChaCha20Poly1305(key) => {
-                let cipher = XChaCha20Poly1305::new(key.into());
+            Self::XChaCha20Poly1305(cipher) => {
                 let mut nonce_bytes = [0u8; NONCE_LEN];
                 rand::thread_rng().fill_bytes(&mut nonce_bytes);
                 let nonce = XNonce::from_slice(&nonce_bytes);
 
-                let ciphertext = cipher
-                    .encrypt(
-                        nonce,
-                        Payload {
-                            msg: plaintext,
-                            aad: aad_path.as_bytes(),
-                        },
-                    )
-                    .map_err(|e| Error::Crypto(format!("encrypt failed: {e}")))?;
-
-                let mut out =
-                    Vec::with_capacity(ENVELOPE_MAGIC.len() + NONCE_LEN + ciphertext.len());
+                let mut out = Vec::with_capacity(HEADER_LEN + plaintext.len() + TAG_LEN);
                 out.extend_from_slice(ENVELOPE_MAGIC);
                 out.extend_from_slice(&nonce_bytes);
-                out.extend_from_slice(&ciphertext);
+                out.extend_from_slice(plaintext);
+
+                let tag = cipher
+                    .encrypt_in_place_detached(nonce, aad_path.as_bytes(), &mut out[HEADER_LEN..])
+                    .map_err(|e| Error::Crypto(format!("encrypt failed: {e}")))?;
+                out.extend_from_slice(&tag);
                 Ok(out)
             }
         }
     }
 
+    /// Decrypts a `STOW1` envelope in-place with path-bound AAD verification.
     pub fn open(&self, aad_path: &str, data: &[u8]) -> Result<Vec<u8>> {
         match self {
             Self::None => {
@@ -77,26 +75,20 @@ impl Cipher {
                 }
                 Ok(data.to_vec())
             }
-            Self::XChaCha20Poly1305(key) => {
-                if data.len() < ENVELOPE_MAGIC.len() + NONCE_LEN + 16
+            Self::XChaCha20Poly1305(cipher) => {
+                if data.len() < HEADER_LEN + TAG_LEN
                     || &data[..ENVELOPE_MAGIC.len()] != ENVELOPE_MAGIC
                 {
                     return Err(Error::Crypto("invalid STOW1 envelope header".into()));
                 }
-                let nonce = XNonce::from_slice(
-                    &data[ENVELOPE_MAGIC.len()..ENVELOPE_MAGIC.len() + NONCE_LEN],
-                );
-                let ciphertext = &data[ENVELOPE_MAGIC.len() + NONCE_LEN..];
-                let cipher = XChaCha20Poly1305::new(key.into());
+                let nonce = XNonce::from_slice(&data[ENVELOPE_MAGIC.len()..HEADER_LEN]);
+                let tag_offset = data.len() - TAG_LEN;
+                let mut buf = data[HEADER_LEN..tag_offset].to_vec();
+                let tag = chacha20poly1305::Tag::from_slice(&data[tag_offset..]);
                 cipher
-                    .decrypt(
-                        nonce,
-                        Payload {
-                            msg: ciphertext,
-                            aad: aad_path.as_bytes(),
-                        },
-                    )
-                    .map_err(|_| Error::InvalidKey)
+                    .decrypt_in_place_detached(nonce, aad_path.as_bytes(), &mut buf, tag)
+                    .map_err(|_| Error::InvalidKey)?;
+                Ok(buf)
             }
         }
     }
@@ -147,9 +139,7 @@ pub fn generate_id(prefix: &str) -> String {
     let mut hex = String::with_capacity(prefix.len() + 1 + 16);
     hex.push_str(prefix);
     hex.push('_');
-    for b in bytes {
-        hex.push_str(&format!("{b:02x}"));
-    }
+    hex.push_str(&crate::driver::local::hex_lower(&bytes));
     hex
 }
 

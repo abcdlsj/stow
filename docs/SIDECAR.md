@@ -1,114 +1,68 @@
-# Stow Sidecar (`stowd`)
+# Stow Sidecar (`stowd`) — JSON-RPC 2.0 Protocol v2
 
-`stowd` is a single-binary persistent sidecar daemon built directly on `crates/stow`. It lets any desktop/mobile/CLI app (Swift, Tauri, Electron, Flutter, Python, Node, etc.) use Stow's encrypted S3/R2 & GitHub sync without FFI bindings or re-implementing the `STOW1` protocol.
+`stowd` is a single-binary persistent sidecar daemon built directly on `crates/stow` (`protocol_version: 2`). It exposes Stow's encrypted S3/R2 & GitHub sync over `--stdio`, `--http`, or `--socket` without FFI bindings.
 
 ## Key Properties
 
-- **Single Argon2id unlock per session**: Unlock once via `vault.open` (or `--passphrase-env`), then serve any number of `app_id` namespaces from memory.
-- **Two transports, one JSON-RPC 2.0 protocol**:
-  - `--stdio` (default): NDJSON over `stdin`/`stdout` (zero ports, zero firewall prompts, exits automatically on parent EOF).
-  - `--http 127.0.0.1:0` or `--socket /path/to/stowd.sock`: HTTP/1.1 `POST /rpc` + `GET /healthz`, protected by constant-time `Authorization: Bearer <token>` and an automatic `stdin` EOF watchdog so the sidecar never leaks if the host app crashes.
+- **Single Argon2id unlock per session**: Unlock once via `vault.open` (or `--passphrase-env`), then serve any number of nested scopes concurrently (session lock is released before storage/network I/O).
+- **Automatic fault tolerance**: Opened vaults automatically wrap the backend driver with `RetryLayer::default()`.
+- **Cross-process safety**: LocalDir vaults enforce OS-level advisory file locking (`<root>/.stow.lock`) + `fsync` atomic writes, safe for concurrent access from `stowd`, Rust, and Go processes.
+- **Transports**:
+  - `--stdio` (default): NDJSON over `stdin`/`stdout`.
+  - `--http 127.0.0.1:0` or `--socket /path/to/stowd.sock`: HTTP/1.1 `POST /rpc` + `GET /healthz`, protected by constant-time `Authorization: Bearer <token>` and an automatic `stdin` EOF watchdog.
 
 ## Quickstart
 
-### 1. Build
-
 ```bash
 cargo build --release -p stowd
-# Binary: target/release/stowd
-```
-
-### 2. Run over stdio (default)
-
-```bash
 stowd --stdio --app zoet
 ```
 
-Send one JSON-RPC 2.0 object per line on `stdin`, read one response per line on `stdout`:
-
 ```json
-{"jsonrpc":"2.0","id":1,"method":"vault.open","params":{"passphrase":"user-passphrase"}}
-{"jsonrpc":"2.0","id":2,"method":"kv.set","params":{"key":"playback.volume","value":0.85}}
-{"jsonrpc":"2.0","id":3,"method":"kv.get","params":{"key":"playback.volume"}}
+{"jsonrpc":"2.0","id":1,"method":"ping"}
+{"jsonrpc":"2.0","id":2,"method":"vault.open","params":{"passphrase":"user-passphrase"}}
+{"jsonrpc":"2.0","id":3,"method":"collection.put","params":{"scope":["zoet","playlists"],"collection":"items","key":"chill","value":{"tracks":["a.mp3"]},"policy":"keep_both","if_rev":0}}
+{"jsonrpc":"2.0","id":4,"method":"collection.sync","params":{"scope":"zoet/playlists","collection":"items","policy":"lww","local":{}}}
 ```
 
-### 3. Run over HTTP or Unix Domain Socket
+## Protocol v2 Methods
 
-```bash
-stowd --http 127.0.0.1:0 --app zoet
-# or (Unix):
-stowd --socket /tmp/stowd.sock --app zoet
-```
+`scope` accepts either a string (`"zoet"`, `"zoet/playlists"`), an array (`["zoet", "playlists"]`), or may be omitted when `--app` / `default_scope` is set.
 
-On startup, `stowd` prints a single JSON ready line to `stdout`:
-
-```json
-{"ready":true,"version":"0.1.0","pid":12345,"transport":"http","addr":"127.0.0.1:54321","token":"<64-hex-token>"}
-```
-
-Call `POST /rpc` with `Authorization: Bearer <token>`:
-
-```bash
-curl -sS -X POST "http://127.0.0.1:54321/rpc" \
-  -H "Authorization: Bearer <token>" \
-  -H "Content-Type: application/json" \
-  -d '{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}'
-```
-
-## CLI Options
-
-| Flag | Description |
-| --- | --- |
-| `--stdio` | NDJSON JSON-RPC 2.0 over stdin/stdout (default) |
-| `--http <ADDR>` | HTTP/1.1 JSON-RPC 2.0 listener (supports `127.0.0.1:0` for ephemeral port) |
-| `--socket <PATH>` | Unix Domain Socket HTTP/1.1 listener (`0600`, cleaned up on exit) |
-| `--token <SECRET>` | Bearer token for `--http`/`--socket` (auto-generated 256-bit hex if omitted) |
-| `--vault <PATH>` | Override `vault.json` path (default: `STOW_VAULT_PATH` or `~/.config/stow/vault.json`) |
-| `--app <APP_ID>` | Default `app_id` when omitted in RPC `params` |
-| `--passphrase-env <VAR>` | Unlock vault at startup using passphrase from environment variable |
-| `--no-stdin-watchdog` | Disable automatic exit when stdin hits EOF in `--http`/`--socket` mode |
-
-## JSON-RPC 2.0 Methods
-
-### Lifecycle & Vault
-
-| Method | Params | Result |
-| --- | --- | --- |
-| `ping` | `{}` | `{"pong":true,"version":"...","pid":123}` |
-| `status` | `{}` | Vault configured/unlocked state, `default_app_id`, `open_apps`, secret-free `profile` |
-| `shutdown` | `{}` | `{"shutting_down":true}` (graceful exit) |
-| `vault.discover` | `{vault_path?}` | `{"configured":bool,"path":"...","profile":...}` |
-| `vault.open` / `vault.unlock` | `{passphrase?, vault_path?, default_app_id?}` | Unlocks Vault into memory; returns `profile` summary |
-| `vault.lock` | `{}` | Drops decrypted key & app handles from memory |
-
-### Onboarding
-
-| Method | Params | Result |
-| --- | --- | --- |
-| `onboard.local` | `{root, passphrase?, save_as_default?, auto_unlock?}` | Initializes local directory vault |
-| `onboard.github.start` | `{client_id}` | `GitHubDeviceChallenge` (`user_code`, `verification_uri`, `device_code`, ...) |
-| `onboard.github.poll` | `{client_id, device_code}` | `{"status":"pending"|"slow_down"}` or `{"status":"authorized","access_token":"..."}` |
-| `onboard.github.provision` | `{token, repo_name, passphrase?, save_as_default?, auto_unlock?}` | Creates private repo if absent and saves `vault.json` |
-| `onboard.r2.token_url` | `{}` | `{"url":"https://dash.cloudflare.com/..."}` |
-| `onboard.r2.provision` | `{cf_api_token, bucket_name, r2_access_key_id, r2_secret_access_key, passphrase?, save_as_default?, auto_unlock?}` | Discovers `account_id`, creates R2 bucket, saves `vault.json` |
-
-### Sync Primitives
-
-All primitive methods accept an optional `app_id` (required if `--app` / `default_app_id` was not set).
-
-- **KV**: `kv.get` (`{key}`), `kv.set` (`{key, value, updated_at_ms?}`), `kv.delete` (`{key}`), `kv.list` (`{}`), `kv.sync_map` (`{local}`)
-- **Docs**: `docs.get` (`{id}`), `docs.put` (`{id, content_utf8 | content_b64, content_type?}`), `docs.put_checked` (`{id, base_rev, content_utf8 | content_b64, content_type?}`), `docs.delete` (`{id}`), `docs.list` (`{}`)
-- **Blobs**: `blobs.put` (`{data_b64}`), `blobs.get` (`{hash}`), `blobs.exists` (`{hash}`), `blobs.delete` (`{hash}`)
+| Category | Method | Params | Result |
+| :--- | :--- | :--- | :--- |
+| Lifecycle | `ping` | `{}` | `{ pong, protocol_version: 2, version, pid }` |
+| Lifecycle | `status` | `{}` | `{ protocol_version: 2, vault_configured, vault_path, unlocked, default_scope, open_scopes, profile }` |
+| Lifecycle | `shutdown` | `{}` | `{ shutting_down: true }` |
+| Vault | `vault.discover` | `{ vault_path? }` | `{ configured, path, profile }` |
+| Vault | `vault.open` / `vault.unlock` | `{ passphrase?, vault_path?, default_scope? }` | `{ protocol_version: 2, unlocked: true, vault_path, default_scope, profile }` |
+| Vault | `vault.lock` | `{}` | `{ locked: true }` |
+| Onboard | `onboard.local` | `{ root, passphrase?, save_as_default?, auto_unlock? }` | `{ saved_path, unlocked, profile }` |
+| Onboard | `onboard.github.start` | `{ client_id }` | `GitHubDeviceChallenge` |
+| Onboard | `onboard.github.poll` | `{ client_id, device_code }` | `{ status: "pending"|"slow_down"|"authorized", access_token? }` |
+| Onboard | `onboard.github.provision` | `{ token, repo_name, passphrase?, save_as_default?, auto_unlock? }` | `{ saved_path, unlocked, profile }` |
+| Onboard | `onboard.r2.token_url` | `{}` | `{ url }` |
+| Onboard | `onboard.r2.provision` | `{ cf_api_token, bucket_name, r2_access_key_id, r2_secret_access_key, passphrase?, save_as_default?, auto_unlock? }` | `{ saved_path, unlocked, profile }` |
+| Collection | `collection.get` | `{ scope?, collection, key }` | `{ found, entry }` |
+| Collection | `collection.put` | `{ scope?, collection, key, value, policy?: "lww"|"keep_both"|"fail", if_rev?, updated_at_ms? }` | `{ outcome: "saved"|"skipped"|"conflict", entry?, remote?, conflict_entry? }` |
+| Collection | `collection.delete` | `{ scope?, collection, key, updated_at_ms? }` | `{ key, deleted: true }` |
+| Collection | `collection.list` | `{ scope?, collection }` | `{ entries: Entry[] }` |
+| Collection | `collection.sync` | `{ scope?, collection, policy?, local: {key: Entry}, cursor? }` | `{ report, merged, cursor }` |
+| Blobs | `blobs.put` | `{ scope?, data_b64 }` | `{ hash }` |
+| Blobs | `blobs.get` | `{ scope?, hash }` | `{ found, data_b64 }` |
+| Blobs | `blobs.exists` | `{ scope?, hash }` | `{ exists }` |
+| Blobs | `blobs.delete` | `{ scope?, hash }` | `{ deleted: true }` |
+| Blobs | `blobs.list` | `{ scope? }` | `{ hashes: string[] }` |
 
 ## Error Codes
 
-| Code | `error.data.code_name` | Meaning |
-| --- | --- | --- |
+| Code | `data.code_name` | Meaning |
+| :--- | :--- | :--- |
 | `-32001` | `VAULT_NOT_CONFIGURED` | No `vault.json` found |
-| `-32002` | `VAULT_LOCKED` / `KEY_REQUIRED` | Call `vault.open` first or supply passphrase |
+| `-32002` | `VAULT_LOCKED` / `KEY_REQUIRED` | Vault not unlocked or passphrase required |
 | `-32003` | `INVALID_KEY` | Wrong passphrase / recovery key |
 | `-32004` | `NOT_FOUND` | Object not found |
-| `-32005` | `PRECONDITION_FAILED` | Concurrent write conflict |
-| `-32006` | `INVALID_ARGUMENT` / `INVALID_APP_ID` | Invalid input parameter |
+| `-32005` | `PRECONDITION_FAILED` | Concurrent write / CAS `if_rev` mismatch |
+| `-32006` | `INVALID_SCOPE` / `INVALID_ARGUMENT` | Invalid scope, collection, key, or hash |
 | `-32007` | `TRANSPORT_ERROR` / `HTTP_ERROR` | Network or backend HTTP error |
-| `-32008` | `CRYPTO_ERROR` | Envelope/AEAD decryption error |
+| `-32008` | `CRYPTO_ERROR` | Envelope header or integrity verification error |

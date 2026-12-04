@@ -1,51 +1,74 @@
-use std::env;
-use std::path::Path;
+//! Interoperability helper invoked by `go test` (`TestRustGoCrossLanguageInterop`)
+//! to verify that Rust and Go SDKs read and write the exact same encrypted `STOW1`
+//! v0.2 Vault format (`Vault` -> `Scope` -> `Collection` / `Blobs`).
 
-use stow::{Vault, VaultProfile};
+use std::env;
+use std::path::PathBuf;
+
+use serde_json::json;
+use stow::Vault;
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    if args.len() != 4 {
-        eprintln!("usage: interop_helper <vault.json> <passphrase> <go_blob_hash>");
+    if args.len() < 4 {
+        eprintln!("usage: interop_helper <write|verify> <profile_path> <passphrase>");
         std::process::exit(2);
     }
-    let profile = VaultProfile::load_from(Path::new(&args[1])).expect("load vault profile");
-    let pass = &args[2];
-    let go_blob_hash = &args[3];
+    let mode = args[1].as_str();
+    let profile_path = PathBuf::from(&args[2]);
+    let passphrase = args[3].as_str();
 
     let vault = Vault::builder()
-        .profile(profile)
-        .passphrase(pass)
+        .profile_path(&profile_path)
+        .passphrase(passphrase)
         .open()
-        .expect("unlock vault in rust");
-    let scope = vault.scope("interop");
+        .expect("rust open vault");
 
-    // Verify Go -> Rust decryption across collections (kv, docs) and blobs.
-    let kv = scope.collection::<String>("kv").lww();
-    let greeting = kv.get("greeting").expect("rust kv get").map(|e| e.value);
-    assert_eq!(greeting.as_deref(), Some("from-go"));
+    let zoet = vault.scope("zoet");
+    let settings = zoet.collection::<serde_json::Value>("settings").lww();
+    let notes = zoet
+        .scope("workspace")
+        .collection::<String>("notes")
+        .keep_both();
+    let blobs = zoet.blobs();
 
-    let docs = scope.collection::<String>("docs").keep_both();
-    let doc = docs
-        .get("hello")
-        .expect("rust doc get")
-        .expect("doc exists");
-    assert_eq!(doc.value, "doc-from-go");
+    match mode {
+        "write" => {
+            settings
+                .put("rust_key", &json!({"from": "rust", "n": 42}))
+                .send()
+                .expect("rust collection put");
+            notes
+                .put("hello", &"hello from rust v0.2".to_string())
+                .send()
+                .expect("rust nested scope put");
+            let hash = blobs.put(b"binary-from-rust-v0.2").expect("rust blob put");
+            println!("RUST_BLOB_HASH={hash}");
+        }
+        "verify" => {
+            let go_kv = settings
+                .get("go_key")
+                .expect("rust get go_key")
+                .expect("go_key present");
+            assert_eq!(go_kv.value, json!({"from": "go", "ok": true}));
 
-    let blob = scope
-        .blobs()
-        .get(go_blob_hash)
-        .expect("rust blob get")
-        .expect("blob exists");
-    assert_eq!(blob, b"blob-from-go");
+            let go_note = notes
+                .get("go-note")
+                .expect("rust get go-note")
+                .expect("go-note present");
+            assert_eq!(go_note.value, "hello from go v0.2");
 
-    // Write Rust -> Go encrypted records.
-    kv.put("reply", &"from-rust".to_string())
-        .send()
-        .expect("rust kv put");
-    docs.put("hello-rust", &"doc-from-rust".to_string())
-        .send()
-        .expect("rust doc put");
-    let rust_blob_hash = scope.blobs().put(b"blob-from-rust").expect("rust blob put");
-    println!("{rust_blob_hash}");
+            let expected_hash = args.get(4).expect("expected go blob hash arg");
+            let blob = blobs
+                .get(expected_hash)
+                .expect("rust get go blob")
+                .expect("go blob present");
+            assert_eq!(blob, b"binary-from-go-v0.2");
+            println!("RUST_VERIFY_OK");
+        }
+        other => {
+            eprintln!("unknown mode: {other}");
+            std::process::exit(2);
+        }
+    }
 }

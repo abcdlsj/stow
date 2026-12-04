@@ -18,11 +18,21 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 )
 
 type StoredObject struct {
 	Data    []byte
+	Version string
+}
+
+// ObjectMeta is lightweight metadata returned by StorageDriver.ListMeta for
+// zero-download incremental sync change detection.
+type ObjectMeta struct {
+	Path    string
 	Version string
 }
 
@@ -41,10 +51,15 @@ type PutCondition struct {
 
 type StorageDriver interface {
 	Get(ctx context.Context, path string) (*StoredObject, error)
+	Head(ctx context.Context, path string) (version string, exists bool, err error)
 	Put(ctx context.Context, path string, data []byte, cond PutCondition) (string, error)
 	Delete(ctx context.Context, path string) error
 	List(ctx context.Context, prefix string) ([]string, error)
+	ListMeta(ctx context.Context, prefix string) ([]ObjectMeta, error)
 }
+
+// Layer wraps a StorageDriver with composable middleware (retry, cache, metrics, etc.).
+type Layer func(next StorageDriver) StorageDriver
 
 func buildDriver(cfg BackendConfig) (StorageDriver, error) {
 	switch cfg.Type {
@@ -67,10 +82,262 @@ func buildDriver(cfg BackendConfig) (StorageDriver, error) {
 	}
 }
 
-// --- LocalDir Driver ---
+func newPooledHTTPClient() *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.MaxIdleConns = 64
+	tr.MaxIdleConnsPerHost = 32
+	tr.IdleConnTimeout = 90 * time.Second
+	return &http.Client{
+		Timeout:   30 * time.Second,
+		Transport: tr,
+	}
+}
+
+// --- RetryLayer & CacheLayer ---
+
+// RetryLayer retries transient transport errors with exponential backoff.
+func RetryLayer(maxRetries int, baseDelay time.Duration) Layer {
+	if maxRetries < 0 {
+		maxRetries = 0
+	}
+	return func(next StorageDriver) StorageDriver {
+		return &retryDriver{next: next, maxRetries: maxRetries, baseDelay: baseDelay}
+	}
+}
+
+type retryDriver struct {
+	next       StorageDriver
+	maxRetries int
+	baseDelay  time.Duration
+}
+
+func isRetryableErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrPreconditionFailed) || errors.Is(err, ErrInvalidArgument) ||
+		errors.Is(err, ErrInvalidScope) || errors.Is(err, ErrKeyRequired) ||
+		errors.Is(err, ErrInvalidKey) || errors.Is(err, ErrCrypto) ||
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	return true
+}
+
+func (r *retryDriver) retry(ctx context.Context, fn func() error) error {
+	var err error
+	for attempt := 0; attempt <= r.maxRetries; attempt++ {
+		if err = fn(); err == nil || !isRetryableErr(err) || attempt == r.maxRetries {
+			return err
+		}
+		delay := r.baseDelay << min(attempt, 10)
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+	return err
+}
+
+func (r *retryDriver) Get(ctx context.Context, path string) (*StoredObject, error) {
+	var out *StoredObject
+	err := r.retry(ctx, func() error {
+		var e error
+		out, e = r.next.Get(ctx, path)
+		return e
+	})
+	return out, err
+}
+
+func (r *retryDriver) Head(ctx context.Context, path string) (string, bool, error) {
+	var ver string
+	var ok bool
+	err := r.retry(ctx, func() error {
+		var e error
+		ver, ok, e = r.next.Head(ctx, path)
+		return e
+	})
+	return ver, ok, err
+}
+
+func (r *retryDriver) Put(ctx context.Context, path string, data []byte, cond PutCondition) (string, error) {
+	var ver string
+	err := r.retry(ctx, func() error {
+		var e error
+		ver, e = r.next.Put(ctx, path, data, cond)
+		return e
+	})
+	return ver, err
+}
+
+func (r *retryDriver) Delete(ctx context.Context, path string) error {
+	return r.retry(ctx, func() error { return r.next.Delete(ctx, path) })
+}
+
+func (r *retryDriver) List(ctx context.Context, prefix string) ([]string, error) {
+	var out []string
+	err := r.retry(ctx, func() error {
+		var e error
+		out, e = r.next.List(ctx, prefix)
+		return e
+	})
+	return out, err
+}
+
+func (r *retryDriver) ListMeta(ctx context.Context, prefix string) ([]ObjectMeta, error) {
+	var out []ObjectMeta
+	err := r.retry(ctx, func() error {
+		var e error
+		out, e = r.next.ListMeta(ctx, prefix)
+		return e
+	})
+	return out, err
+}
+
+// CacheLayer adds a bounded in-memory read-through / write-through object cache.
+func CacheLayer(maxEntries int) Layer {
+	if maxEntries <= 0 {
+		maxEntries = 4096
+	}
+	return func(next StorageDriver) StorageDriver {
+		return &cacheDriver{
+			next:       next,
+			maxEntries: maxEntries,
+			entries:    make(map[string]StoredObject),
+		}
+	}
+}
+
+type cacheDriver struct {
+	next       StorageDriver
+	maxEntries int
+	mu         sync.RWMutex
+	entries    map[string]StoredObject
+}
+
+func (c *cacheDriver) store(path string, obj StoredObject) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.entries) >= c.maxEntries {
+		if _, exists := c.entries[path]; !exists {
+			for k := range c.entries {
+				delete(c.entries, k)
+				break
+			}
+		}
+	}
+	cp := make([]byte, len(obj.Data))
+	copy(cp, obj.Data)
+	c.entries[path] = StoredObject{Data: cp, Version: obj.Version}
+}
+
+func (c *cacheDriver) Get(ctx context.Context, path string) (*StoredObject, error) {
+	c.mu.RLock()
+	if hit, ok := c.entries[path]; ok {
+		cp := make([]byte, len(hit.Data))
+		copy(cp, hit.Data)
+		c.mu.RUnlock()
+		return &StoredObject{Data: cp, Version: hit.Version}, nil
+	}
+	c.mu.RUnlock()
+
+	obj, err := c.next.Get(ctx, path)
+	if err != nil || obj == nil {
+		return obj, err
+	}
+	c.store(path, *obj)
+	return obj, nil
+}
+
+func (c *cacheDriver) Head(ctx context.Context, path string) (string, bool, error) {
+	c.mu.RLock()
+	if hit, ok := c.entries[path]; ok {
+		c.mu.RUnlock()
+		return hit.Version, true, nil
+	}
+	c.mu.RUnlock()
+	return c.next.Head(ctx, path)
+}
+
+func (c *cacheDriver) Put(ctx context.Context, path string, data []byte, cond PutCondition) (string, error) {
+	ver, err := c.next.Put(ctx, path, data, cond)
+	if err != nil {
+		c.mu.Lock()
+		delete(c.entries, path)
+		c.mu.Unlock()
+		return "", err
+	}
+	c.store(path, StoredObject{Data: data, Version: ver})
+	return ver, nil
+}
+
+func (c *cacheDriver) Delete(ctx context.Context, path string) error {
+	if err := c.next.Delete(ctx, path); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	delete(c.entries, path)
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *cacheDriver) List(ctx context.Context, prefix string) ([]string, error) {
+	return c.next.List(ctx, prefix)
+}
+
+func (c *cacheDriver) ListMeta(ctx context.Context, prefix string) ([]ObjectMeta, error) {
+	return c.next.ListMeta(ctx, prefix)
+}
+
+// --- LocalDir Driver (cross-process flock + fsync atomic durability) ---
+
+const lockFileName = ".stow.lock"
+
+var (
+	localDriverMu sync.Mutex
+	tmpFileSeq    atomic.Uint64
+)
+
+func atomicWriteDurable(target string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(target)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	seq := tmpFileSeq.Add(1)
+	tmp := filepath.Join(dir, fmt.Sprintf(".%s.tmp.%d.%d", filepath.Base(target), os.Getpid(), seq))
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
 
 type localDriver struct {
-	root string
+	root     string
+	lockPath string
 }
 
 func newLocalDriver(root string) (*localDriver, error) {
@@ -80,20 +347,60 @@ func newLocalDriver(root string) (*localDriver, error) {
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		return nil, err
 	}
-	return &localDriver{root: root}, nil
+	return &localDriver{
+		root:     root,
+		lockPath: filepath.Join(root, lockFileName),
+	}, nil
 }
 
 func (d *localDriver) resolve(rel string) (string, error) {
 	clean := strings.TrimPrefix(rel, "/")
-	if clean == "" {
-		return "", fmt.Errorf("%w: empty path", ErrInvalidArgument)
+	if clean == "" || strings.ContainsRune(clean, 0) {
+		return "", fmt.Errorf("%w: unsafe path %q", ErrInvalidArgument, rel)
 	}
 	for _, seg := range strings.Split(clean, "/") {
-		if seg == "" || seg == ".." || seg == "." {
+		if seg == "" || seg == ".." || seg == "." || seg == lockFileName {
 			return "", fmt.Errorf("%w: unsafe path %q", ErrInvalidArgument, rel)
 		}
 	}
 	return filepath.Join(d.root, filepath.FromSlash(clean)), nil
+}
+
+func (d *localDriver) acquireLock() (func(), error) {
+	localDriverMu.Lock()
+	f, err := os.OpenFile(d.lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		localDriverMu.Unlock()
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		_ = f.Close()
+		localDriverMu.Unlock()
+		return nil, err
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+		localDriverMu.Unlock()
+	}, nil
+}
+
+func (d *localDriver) walkStartDir(normPrefix string) string {
+	if normPrefix == "" {
+		return d.root
+	}
+	trimmed := strings.TrimRight(normPrefix, "/")
+	direct := filepath.Join(d.root, filepath.FromSlash(trimmed))
+	if st, err := os.Stat(direct); err == nil && st.IsDir() {
+		return direct
+	}
+	if idx := strings.LastIndexByte(trimmed, '/'); idx > 0 {
+		parent := filepath.Join(d.root, filepath.FromSlash(trimmed[:idx]))
+		if st, err := os.Stat(parent); err == nil && st.IsDir() {
+			return parent
+		}
+	}
+	return d.root
 }
 
 func sha256Hex(b []byte) string {
@@ -116,11 +423,32 @@ func (d *localDriver) Get(_ context.Context, path string) (*StoredObject, error)
 	return &StoredObject{Data: data, Version: sha256Hex(data)}, nil
 }
 
+func (d *localDriver) Head(_ context.Context, path string) (string, bool, error) {
+	full, err := d.resolve(path)
+	if err != nil {
+		return "", false, err
+	}
+	data, err := os.ReadFile(full)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return sha256Hex(data), true, nil
+}
+
 func (d *localDriver) Put(_ context.Context, path string, data []byte, cond PutCondition) (string, error) {
 	full, err := d.resolve(path)
 	if err != nil {
 		return "", err
 	}
+	unlock, err := d.acquireLock()
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+
 	switch cond.Kind {
 	case PutIfAbsent:
 		if _, err := os.Stat(full); err == nil {
@@ -135,15 +463,7 @@ func (d *localDriver) Put(_ context.Context, path string, data []byte, cond PutC
 			return "", ErrPreconditionFailed
 		}
 	}
-	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-		return "", err
-	}
-	tmp := fmt.Sprintf("%s.tmp.%d", full, os.Getpid())
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return "", err
-	}
-	if err := os.Rename(tmp, full); err != nil {
-		_ = os.Remove(tmp)
+	if err := atomicWriteDurable(full, data, 0o600); err != nil {
 		return "", err
 	}
 	return sha256Hex(data), nil
@@ -154,6 +474,12 @@ func (d *localDriver) Delete(_ context.Context, path string) error {
 	if err != nil {
 		return err
 	}
+	unlock, err := d.acquireLock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	if err := os.Remove(full); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -162,10 +488,18 @@ func (d *localDriver) Delete(_ context.Context, path string) error {
 
 func (d *localDriver) List(_ context.Context, prefix string) ([]string, error) {
 	norm := strings.TrimPrefix(prefix, "/")
+	start := d.walkStartDir(norm)
 	var out []string
-	err := filepath.WalkDir(d.root, func(p string, entry os.DirEntry, walkErr error) error {
+	err := filepath.WalkDir(start, func(p string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
+			if errors.Is(walkErr, os.ErrNotExist) {
+				return nil
+			}
 			return walkErr
+		}
+		name := entry.Name()
+		if name == lockFileName || strings.Contains(name, ".tmp.") {
+			return nil
 		}
 		if entry.IsDir() {
 			return nil
@@ -175,7 +509,7 @@ func (d *localDriver) List(_ context.Context, prefix string) ([]string, error) {
 			return err
 		}
 		relSlash := filepath.ToSlash(rel)
-		if strings.HasPrefix(relSlash, norm) && !strings.Contains(relSlash, ".tmp.") {
+		if strings.HasPrefix(relSlash, norm) {
 			out = append(out, relSlash)
 		}
 		return nil
@@ -184,6 +518,23 @@ func (d *localDriver) List(_ context.Context, prefix string) ([]string, error) {
 		return nil, err
 	}
 	sort.Strings(out)
+	return out, nil
+}
+
+func (d *localDriver) ListMeta(ctx context.Context, prefix string) ([]ObjectMeta, error) {
+	paths, err := d.List(ctx, prefix)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ObjectMeta, 0, len(paths))
+	for _, rel := range paths {
+		full := filepath.Join(d.root, filepath.FromSlash(rel))
+		data, err := os.ReadFile(full)
+		if err != nil {
+			continue
+		}
+		out = append(out, ObjectMeta{Path: rel, Version: sha256Hex(data)})
+	}
 	return out, nil
 }
 
@@ -215,7 +566,7 @@ func newS3Driver(endpoint, region, bucket, accessKey, secretKey, prefix string, 
 		secretKey: secretKey,
 		prefix:    strings.Trim(prefix, "/"),
 		pathStyle: pathStyle,
-		client:    &http.Client{Timeout: 30 * time.Second},
+		client:    newPooledHTTPClient(),
 	}, nil
 }
 
@@ -257,12 +608,20 @@ func (d *s3Driver) buildURL(key string, query map[string]string) (fullURL, host,
 			canonicalURI = basePath
 		}
 	}
-	var qPairs []string
-	for k, v := range query {
-		qPairs = append(qPairs, awsEncodeSeg(k)+"="+awsEncodeSeg(v))
+
+	if len(query) > 0 {
+		keys := make([]string, 0, len(query))
+		for k := range query {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
+			parts = append(parts, awsEncodeSeg(k)+"="+awsEncodeSeg(query[k]))
+		}
+		canonicalQuery = strings.Join(parts, "&")
 	}
-	sort.Strings(qPairs)
-	canonicalQuery = strings.Join(qPairs, "&")
+
 	fullURL = fmt.Sprintf("%s://%s%s", u.Scheme, host, canonicalURI)
 	if canonicalQuery != "" {
 		fullURL += "?" + canonicalQuery
@@ -270,44 +629,47 @@ func (d *s3Driver) buildURL(key string, query map[string]string) (fullURL, host,
 	return fullURL, host, canonicalURI, canonicalQuery, nil
 }
 
-func (d *s3Driver) signRequest(req *http.Request, host, canonicalURI, canonicalQuery string, payload []byte) {
+func (d *s3Driver) sign(req *http.Request, host, canonicalURI, canonicalQuery string, payload []byte, extra map[string]string) {
 	now := time.Now().UTC()
 	amzDate := now.Format("20060102T150405Z")
 	dateStamp := now.Format("20060102")
 	payloadHash := sha256Hex(payload)
 
-	req.Header.Set("x-amz-date", amzDate)
-	req.Header.Set("x-amz-content-sha256", payloadHash)
-
-	hdrMap := map[string]string{
+	headers := map[string]string{
 		"host":                 host,
 		"x-amz-content-sha256": payloadHash,
 		"x-amz-date":           amzDate,
 	}
-	for k, vals := range req.Header {
-		lk := strings.ToLower(k)
-		if lk == "authorization" || lk == "user-agent" {
-			continue
-		}
-		hdrMap[lk] = strings.TrimSpace(strings.Join(vals, ","))
+	for k, v := range extra {
+		headers[strings.ToLower(k)] = strings.TrimSpace(v)
 	}
-	var keys []string
-	for k := range hdrMap {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
 
-	var canonHdrs strings.Builder
-	for _, k := range keys {
-		canonHdrs.WriteString(k)
-		canonHdrs.WriteByte(':')
-		canonHdrs.WriteString(hdrMap[k])
-		canonHdrs.WriteByte('\n')
+	hKeys := make([]string, 0, len(headers))
+	for k := range headers {
+		hKeys = append(hKeys, k)
 	}
-	signedHdrs := strings.Join(keys, ";")
-	canonReq := fmt.Sprintf("%s\n%s\n%s\n%s\n%s\n%s", req.Method, canonicalURI, canonicalQuery, canonHdrs.String(), signedHdrs, payloadHash)
+	sort.Strings(hKeys)
+
+	var canonHeaders strings.Builder
+	for _, k := range hKeys {
+		canonHeaders.WriteString(k)
+		canonHeaders.WriteByte(':')
+		canonHeaders.WriteString(headers[k])
+		canonHeaders.WriteByte('\n')
+	}
+	signedHeaders := strings.Join(hKeys, ";")
+
+	canonicalReq := strings.Join([]string{
+		req.Method,
+		canonicalURI,
+		canonicalQuery,
+		canonHeaders.String(),
+		signedHeaders,
+		payloadHash,
+	}, "\n")
+
 	scope := fmt.Sprintf("%s/%s/s3/aws4_request", dateStamp, d.region)
-	stringToSign := fmt.Sprintf("AWS4-HMAC-SHA256\n%s\n%s\n%s", amzDate, scope, sha256Hex([]byte(canonReq)))
+	stringToSign := fmt.Sprintf("AWS4-HMAC-SHA256\n%s\n%s\n%s", amzDate, scope, sha256Hex([]byte(canonicalReq)))
 
 	kDate := hmacSHA256([]byte("AWS4"+d.secretKey), []byte(dateStamp))
 	kRegion := hmacSHA256(kDate, []byte(d.region))
@@ -315,19 +677,26 @@ func (d *s3Driver) signRequest(req *http.Request, host, canonicalURI, canonicalQ
 	kSigning := hmacSHA256(kService, []byte("aws4_request"))
 	sig := hex.EncodeToString(hmacSHA256(kSigning, []byte(stringToSign)))
 
-	req.Header.Set("Authorization", fmt.Sprintf("AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s", d.accessKey, scope, signedHdrs, sig))
+	auth := fmt.Sprintf("AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s", d.accessKey, scope, signedHeaders, sig)
+	for k, v := range headers {
+		if k != "host" {
+			req.Header.Set(k, v)
+		}
+	}
+	req.Host = host
+	req.Header.Set("Authorization", auth)
 }
 
 func (d *s3Driver) Get(ctx context.Context, path string) (*StoredObject, error) {
-	fullURL, host, uri, q, err := d.buildURL(d.fullKey(path), nil)
+	u, host, uri, q, err := d.buildURL(d.fullKey(path), nil)
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
 	}
-	d.signRequest(req, host, uri, q, nil)
+	d.sign(req, host, uri, q, nil, nil)
 	resp, err := d.client.Do(req)
 	if err != nil {
 		return nil, err
@@ -346,23 +715,48 @@ func (d *s3Driver) Get(ctx context.Context, path string) (*StoredObject, error) 
 	return &StoredObject{Data: body, Version: strings.Trim(resp.Header.Get("ETag"), `"`)}, nil
 }
 
+func (d *s3Driver) Head(ctx context.Context, path string) (string, bool, error) {
+	u, host, uri, q, err := d.buildURL(d.fullKey(path), nil)
+	if err != nil {
+		return "", false, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, u, nil)
+	if err != nil {
+		return "", false, err
+	}
+	d.sign(req, host, uri, q, nil, nil)
+	resp, err := d.client.Do(req)
+	if err != nil {
+		return "", false, err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	if resp.StatusCode == http.StatusNotFound {
+		return "", false, nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", false, fmt.Errorf("stow: s3 HEAD %d", resp.StatusCode)
+	}
+	return strings.Trim(resp.Header.Get("ETag"), `"`), true, nil
+}
+
 func (d *s3Driver) Put(ctx context.Context, path string, data []byte, cond PutCondition) (string, error) {
-	fullURL, host, uri, q, err := d.buildURL(d.fullKey(path), nil)
+	u, host, uri, q, err := d.buildURL(d.fullKey(path), nil)
 	if err != nil {
 		return "", err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, fullURL, bytes.NewReader(data))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "application/octet-stream")
+	extra := map[string]string{"content-type": "application/octet-stream"}
 	switch cond.Kind {
 	case PutIfAbsent:
-		req.Header.Set("If-None-Match", "*")
+		extra["if-none-match"] = "*"
 	case PutIfMatch:
-		req.Header.Set("If-Match", `"`+strings.Trim(cond.Version, `"`)+`"`)
+		extra["if-match"] = fmt.Sprintf(`"%s"`, strings.Trim(cond.Version, `"`))
 	}
-	d.signRequest(req, host, uri, q, data)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, u, bytes.NewReader(data))
+	if err != nil {
+		return "", err
+	}
+	d.sign(req, host, uri, q, data, extra)
 	resp, err := d.client.Do(req)
 	if err != nil {
 		return "", err
@@ -379,15 +773,15 @@ func (d *s3Driver) Put(ctx context.Context, path string, data []byte, cond PutCo
 }
 
 func (d *s3Driver) Delete(ctx context.Context, path string) error {
-	fullURL, host, uri, q, err := d.buildURL(d.fullKey(path), nil)
+	u, host, uri, q, err := d.buildURL(d.fullKey(path), nil)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, fullURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, u, nil)
 	if err != nil {
 		return err
 	}
-	d.signRequest(req, host, uri, q, nil)
+	d.sign(req, host, uri, q, nil, nil)
 	resp, err := d.client.Do(req)
 	if err != nil {
 		return err
@@ -401,56 +795,70 @@ func (d *s3Driver) Delete(ctx context.Context, path string) error {
 }
 
 func (d *s3Driver) List(ctx context.Context, prefix string) ([]string, error) {
-	type listResult struct {
-		IsTruncated           bool   `xml:"IsTruncated"`
-		NextContinuationToken string `xml:"NextContinuationToken"`
-		Contents              []struct {
-			Key string `xml:"Key"`
-		} `xml:"Contents"`
+	metas, err := d.ListMeta(ctx, prefix)
+	if err != nil {
+		return nil, err
 	}
+	out := make([]string, len(metas))
+	for i, m := range metas {
+		out[i] = m.Path
+	}
+	return out, nil
+}
 
+func (d *s3Driver) ListMeta(ctx context.Context, prefix string) ([]ObjectMeta, error) {
 	fullPrefix := d.fullKey(prefix)
-	var out []string
+	var out []ObjectMeta
 	var token string
 	for {
 		qMap := map[string]string{"list-type": "2", "prefix": fullPrefix}
 		if token != "" {
 			qMap["continuation-token"] = token
 		}
-		fullURL, host, uri, q, err := d.buildURL("", qMap)
+		u, host, uri, q, err := d.buildURL("", qMap)
 		if err != nil {
 			return nil, err
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if err != nil {
 			return nil, err
 		}
-		d.signRequest(req, host, uri, q, nil)
+		d.sign(req, host, uri, q, nil, nil)
 		resp, err := d.client.Do(req)
 		if err != nil {
 			return nil, err
 		}
-		body, err := io.ReadAll(resp.Body)
+		body, readErr := io.ReadAll(resp.Body)
 		resp.Body.Close()
-		if err != nil {
-			return nil, err
+		if readErr != nil {
+			return nil, readErr
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			return nil, fmt.Errorf("stow: s3 LIST %d: %s", resp.StatusCode, string(body))
 		}
-		var parsed listResult
+		var parsed struct {
+			IsTruncated           bool   `xml:"IsTruncated"`
+			NextContinuationToken string `xml:"NextContinuationToken"`
+			Contents              []struct {
+				Key  string `xml:"Key"`
+				ETag string `xml:"ETag"`
+			} `xml:"Contents"`
+		}
 		if err := xml.Unmarshal(body, &parsed); err != nil {
 			return nil, err
 		}
-		for _, c := range parsed.Contents {
-			out = append(out, d.stripPrefix(c.Key))
+		for _, item := range parsed.Contents {
+			out = append(out, ObjectMeta{
+				Path:    d.stripPrefix(item.Key),
+				Version: strings.Trim(item.ETag, `"`),
+			})
 		}
 		if !parsed.IsTruncated || parsed.NextContinuationToken == "" {
 			break
 		}
 		token = parsed.NextContinuationToken
 	}
-	sort.Strings(out)
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
 	return out, nil
 }
 
@@ -507,7 +915,7 @@ func newGitHubDriver(owner, repo, branch, token, prefix, apiBase string) (*githu
 		token:   token,
 		prefix:  strings.Trim(prefix, "/"),
 		apiBase: strings.TrimRight(apiBase, "/"),
-		client:  &http.Client{Timeout: 30 * time.Second},
+		client:  newPooledHTTPClient(),
 	}, nil
 }
 
@@ -573,6 +981,14 @@ func (d *githubDriver) Get(ctx context.Context, path string) (*StoredObject, err
 	return &StoredObject{Data: data, Version: parsed.SHA}, nil
 }
 
+func (d *githubDriver) Head(ctx context.Context, path string) (string, bool, error) {
+	obj, err := d.Get(ctx, path)
+	if err != nil || obj == nil {
+		return "", false, err
+	}
+	return obj.Version, true, nil
+}
+
 func (d *githubDriver) Put(ctx context.Context, path string, data []byte, cond PutCondition) (string, error) {
 	full := d.fullPath(path)
 	var sha string
@@ -580,13 +996,8 @@ func (d *githubDriver) Put(ctx context.Context, path string, data []byte, cond P
 	case PutIfMatch:
 		sha = cond.Version
 	case PutIfAbsent:
-		existing, err := d.Get(ctx, path)
-		if err != nil {
-			return "", err
-		}
-		if existing != nil {
-			return "", ErrPreconditionFailed
-		}
+		// GitHub Contents API natively rejects creation when file exists without sha (422).
+		sha = ""
 	case PutAlways:
 		existing, err := d.Get(ctx, path)
 		if err != nil {
@@ -665,6 +1076,18 @@ func (d *githubDriver) Delete(ctx context.Context, path string) error {
 }
 
 func (d *githubDriver) List(ctx context.Context, prefix string) ([]string, error) {
+	metas, err := d.ListMeta(ctx, prefix)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, len(metas))
+	for i, m := range metas {
+		out[i] = m.Path
+	}
+	return out, nil
+}
+
+func (d *githubDriver) ListMeta(ctx context.Context, prefix string) ([]ObjectMeta, error) {
 	fullPrefix := d.fullPath(prefix)
 	u := fmt.Sprintf("%s/repos/%s/%s/git/trees/%s?recursive=1", d.apiBase, d.owner, d.repo, url.PathEscape(d.branch))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
@@ -691,17 +1114,21 @@ func (d *githubDriver) List(ctx context.Context, prefix string) ([]string, error
 		Tree []struct {
 			Path string `json:"path"`
 			Type string `json:"type"`
+			SHA  string `json:"sha"`
 		} `json:"tree"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return nil, err
 	}
-	var out []string
+	var out []ObjectMeta
 	for _, e := range parsed.Tree {
 		if e.Type == "blob" && strings.HasPrefix(e.Path, fullPrefix) {
-			out = append(out, d.stripPrefix(e.Path))
+			out = append(out, ObjectMeta{
+				Path:    d.stripPrefix(e.Path),
+				Version: e.SHA,
+			})
 		}
 	}
-	sort.Strings(out)
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
 	return out, nil
 }

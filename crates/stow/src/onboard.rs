@@ -33,9 +33,9 @@ impl OnboardBuilder {
     }
 
     /// Provisions a local-directory vault (useful for local-folder sync or tests).
-    pub fn local(self, root: impl Into<String>) -> LocalOnboardBuilder {
+    pub fn local(self, root: impl AsRef<std::path::Path>) -> LocalOnboardBuilder {
         LocalOnboardBuilder {
-            root: root.into(),
+            root: root.as_ref().to_string_lossy().into_owned(),
             passphrase: None,
             device_id: None,
         }

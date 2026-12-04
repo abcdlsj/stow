@@ -28,21 +28,31 @@ impl Blobs {
         Ok(format!("{scope_path}/blobs/"))
     }
 
-    fn blob_path(&self, hash: &str) -> Result<String> {
+    fn normalize_hash(hash: &str) -> Result<String> {
         if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(Error::InvalidArgument(format!(
                 "invalid sha256 blob hash: {hash}"
             )));
         }
+        Ok(hash.to_ascii_lowercase())
+    }
+
+    fn blob_path(&self, normalized_hash: &str) -> Result<String> {
         let prefix = self.prefix()?;
-        Ok(format!("{prefix}{}", hash.to_ascii_lowercase()))
+        Ok(format!("{prefix}{normalized_hash}"))
     }
 
     /// Uploads `data` addressed by its plaintext SHA-256 hash.
-    /// Identical blobs are deduplicated automatically (no redundant overwrite).
+    ///
+    /// Performs a lightweight `head()` check first so already-stored blobs skip
+    /// encryption and upload completely. Concurrent duplicate uploads are also
+    /// deduplicated atomically via `PutCondition::IfAbsent`.
     pub fn put(&self, data: &[u8]) -> Result<String> {
         let hash = sha256_hex(data);
         let path = self.blob_path(&hash)?;
+        if self.vault.driver.head(&path)?.is_some() {
+            return Ok(hash);
+        }
         let sealed = self.vault.cipher.seal(&path, data)?;
         match self
             .vault
@@ -54,22 +64,33 @@ impl Blobs {
         }
     }
 
+    /// Fetches, decrypts, and verifies the SHA-256 integrity of the blob.
     pub fn get(&self, hash: &str) -> Result<Option<Vec<u8>>> {
-        let path = self.blob_path(hash)?;
+        let expected = Self::normalize_hash(hash)?;
+        let path = self.blob_path(&expected)?;
         let Some(obj) = self.vault.driver.get(&path)? else {
             return Ok(None);
         };
         let plain = self.vault.cipher.open(&path, &obj.data)?;
+        let actual = sha256_hex(&plain);
+        if actual != expected {
+            return Err(Error::Crypto(format!(
+                "blob integrity mismatch for {expected}: got {actual}"
+            )));
+        }
         Ok(Some(plain))
     }
 
+    /// Lightweight existence check without downloading the blob payload.
     pub fn exists(&self, hash: &str) -> Result<bool> {
-        let path = self.blob_path(hash)?;
-        Ok(self.vault.driver.get(&path)?.is_some())
+        let expected = Self::normalize_hash(hash)?;
+        let path = self.blob_path(&expected)?;
+        Ok(self.vault.driver.head(&path)?.is_some())
     }
 
     pub fn delete(&self, hash: &str) -> Result<()> {
-        let path = self.blob_path(hash)?;
+        let expected = Self::normalize_hash(hash)?;
+        let path = self.blob_path(&expected)?;
         self.vault.driver.delete(&path)
     }
 
@@ -78,8 +99,8 @@ impl Blobs {
         let mut hashes = Vec::new();
         for path in self.vault.driver.list(&prefix)? {
             if let Some(hash) = path.strip_prefix(&prefix) {
-                if !hash.is_empty() && !hash.contains('/') {
-                    hashes.push(hash.to_string());
+                if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    hashes.push(hash.to_ascii_lowercase());
                 }
             }
         }

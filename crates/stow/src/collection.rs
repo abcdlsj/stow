@@ -1,19 +1,31 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use serde_json::Value;
 
-use crate::blobs::sha256_hex;
 use crate::driver::{PutCondition, StoredObject};
 use crate::error::{Error, Result};
 use crate::local_store::{Cursor, LocalStore};
 use crate::policy::Policy;
 use crate::scope::{validate_scope_segments, validate_segment};
 use crate::vault::VaultInner;
+
+const DEFAULT_CONCURRENCY: usize = 16;
+const MAX_CAS_ATTEMPTS: usize = 64;
+const MAX_CONFLICT_SUFFIX_ATTEMPTS: usize = 64;
+
+fn cas_backoff(attempt: usize) {
+    if attempt == 0 {
+        std::thread::yield_now();
+    } else {
+        let jitter = (now_ms().wrapping_mul(6364136223846793005) >> 56) & 0x3f;
+        let us = (attempt as u64).min(16) * 150 + jitter * 10;
+        std::thread::sleep(std::time::Duration::from_micros(us));
+    }
+}
 
 /// A typed entry stored inside a `Collection<T>` with revision and LWW metadata.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -66,7 +78,7 @@ pub enum PutOutcome<T> {
     /// Under `Policy::Lww`, a newer remote entry won so the local write was skipped.
     Skipped { remote: Entry<T> },
     /// Under `Policy::KeepBoth`, remote diverged so the local payload was safely
-    /// preserved under `<key>.conflict.<device_id>.<ts_ms>`.
+    /// preserved under `<key>.conflict.<device_id>.<ts_ms>` (with collision suffix if needed).
     Conflict {
         remote: Entry<T>,
         conflict_entry: Entry<T>,
@@ -99,12 +111,56 @@ pub struct SyncReport {
     pub pulled: usize,
     pub merged: usize,
     pub conflicts: usize,
+    /// Number of unchanged keys skipped via remote version token (ETag / SHA) without downloading.
+    #[serde(default)]
+    pub skipped: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct RawRecord {
+#[derive(Serialize)]
+struct EntryRef<'a, T: Serialize> {
+    key: &'a str,
+    value: &'a T,
+    rev: u64,
+    updated_at_ms: u64,
+    device_id: &'a str,
+    deleted: bool,
+}
+
+#[derive(Serialize)]
+struct TombstoneRef<'a> {
+    key: &'a str,
+    value: Option<()>,
+    rev: u64,
+    updated_at_ms: u64,
+    device_id: &'a str,
+    deleted: bool,
+}
+
+#[derive(Deserialize)]
+struct RecordMeta {
     key: String,
-    value: Value,
+    #[serde(default)]
+    rev: u64,
+    updated_at_ms: u64,
+    device_id: String,
+}
+
+impl RecordMeta {
+    fn wins_over_ts(&self, ts: u64, device_id: &str) -> bool {
+        (self.updated_at_ms, self.device_id.as_str()) > (ts, device_id)
+    }
+}
+
+fn default_none<T>() -> Option<T> {
+    None
+}
+
+#[derive(Deserialize)]
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
+struct DecodedRecord<T> {
+    key: String,
+    #[serde(default = "default_none")]
+    value: Option<T>,
     #[serde(default)]
     rev: u64,
     updated_at_ms: u64,
@@ -113,33 +169,78 @@ struct RawRecord {
     deleted: bool,
 }
 
-impl RawRecord {
-    fn wins_over_ts(&self, ts: u64, device_id: &str) -> bool {
-        (self.updated_at_ms, self.device_id.as_str()) > (ts, device_id)
+enum RemoteRecord<T> {
+    Live(Entry<T>),
+    Tombstone(RecordMeta),
+}
+
+impl<T> RemoteRecord<T> {
+    fn key(&self) -> &str {
+        match self {
+            Self::Live(e) => &e.key,
+            Self::Tombstone(m) => &m.key,
+        }
     }
 
-    fn wins_over(&self, other: &Self) -> bool {
-        (self.updated_at_ms, self.device_id.as_str())
-            > (other.updated_at_ms, other.device_id.as_str())
+    fn rev(&self) -> u64 {
+        match self {
+            Self::Live(e) => e.rev,
+            Self::Tombstone(m) => m.rev,
+        }
+    }
+
+    fn updated_at_ms(&self) -> u64 {
+        match self {
+            Self::Live(e) => e.updated_at_ms,
+            Self::Tombstone(m) => m.updated_at_ms,
+        }
+    }
+
+    fn device_id(&self) -> &str {
+        match self {
+            Self::Live(e) => &e.device_id,
+            Self::Tombstone(m) => &m.device_id,
+        }
+    }
+
+    fn is_deleted(&self) -> bool {
+        matches!(self, Self::Tombstone(_))
+    }
+
+    fn wins_over_ts(&self, ts: u64, device_id: &str) -> bool {
+        (self.updated_at_ms(), self.device_id()) > (ts, device_id)
+    }
+
+    fn into_live(self) -> Option<Entry<T>> {
+        match self {
+            Self::Live(e) => Some(e),
+            Self::Tombstone(_) => None,
+        }
     }
 }
 
-/// Legacy v0.1.0 `Document` wire shape (`apps/<app>/docs/<id>.json`).
-#[derive(Debug, Deserialize)]
-struct LegacyDocument {
-    id: String,
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct SyncCursorState {
+    v: u8,
+    versions: BTreeMap<String, KeySyncState>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct KeySyncState {
+    remote_ver: String,
     rev: u64,
     updated_at_ms: u64,
     device_id: String,
-    #[serde(default)]
-    #[allow(dead_code)]
-    content_type: String,
-    content_b64: String,
+    deleted: bool,
 }
 
-struct ParsedRecord {
-    raw: RawRecord,
-    legacy_bytes: Option<Vec<u8>>,
+impl KeySyncState {
+    fn matches_local<T>(&self, loc: &Entry<T>) -> bool {
+        self.rev == loc.rev
+            && self.updated_at_ms == loc.updated_at_ms
+            && self.device_id == loc.device_id
+            && self.deleted == loc.deleted
+    }
 }
 
 /// Typed, policy-driven collection scoped to `<scope_path>/<collection_name>/`.
@@ -151,6 +252,7 @@ pub struct Collection<T> {
     scope_segments: Vec<String>,
     name: String,
     policy: Policy<T>,
+    concurrency: usize,
     _marker: PhantomData<fn() -> T>,
 }
 
@@ -161,6 +263,7 @@ impl<T> Clone for Collection<T> {
             scope_segments: self.scope_segments.clone(),
             name: self.name.clone(),
             policy: self.policy.clone(),
+            concurrency: self.concurrency,
             _marker: PhantomData,
         }
     }
@@ -173,6 +276,7 @@ impl<T> Collection<T> {
             scope_segments,
             name,
             policy: Policy::Lww,
+            concurrency: DEFAULT_CONCURRENCY,
             _marker: PhantomData,
         }
     }
@@ -186,6 +290,12 @@ impl<T> Collection<T> {
     /// Alias for `with_policy` for fluent readability (`collection.on_conflict(Policy::KeepBoth)`).
     pub fn on_conflict(self, policy: Policy<T>) -> Self {
         self.with_policy(policy)
+    }
+
+    /// Sets the maximum parallel worker count used by `list()` and `sync()`.
+    pub fn with_concurrency(mut self, concurrency: usize) -> Self {
+        self.concurrency = concurrency.max(1);
+        self
     }
 
     /// Uses Last-Write-Wins policy (default).
@@ -235,38 +345,17 @@ impl<T> Collection<T> {
         Ok(format!("{prefix}{clean}.json"))
     }
 
-    fn legacy_hashed_path(&self, key: &str) -> Result<String> {
-        let prefix = self.prefix()?;
-        Ok(format!("{prefix}{}.json", sha256_hex(key.as_bytes())))
-    }
-
-    fn read_parsed_at(&self, path: &str) -> Result<Option<(StoredObject, ParsedRecord)>> {
+    fn read_meta_at(&self, path: &str) -> Result<Option<(StoredObject, RecordMeta)>> {
         let Some(obj) = self.vault.driver.get(path)? else {
             return Ok(None);
         };
         let plain = self.vault.cipher.open(path, &obj.data)?;
-        let parsed = parse_record(&plain)?;
-        Ok(Some((obj, parsed)))
-    }
-
-    fn find_existing(&self, key: &str) -> Result<Option<(String, StoredObject, ParsedRecord)>> {
-        let primary = self.key_path(key)?;
-        if let Some((obj, parsed)) = self.read_parsed_at(&primary)? {
-            return Ok(Some((primary, obj, parsed)));
-        }
-        // Fallback to legacy v0.1.0 hashed KV path (`apps/<app>/kv/<sha256(key)>.json`).
-        let legacy = self.legacy_hashed_path(key)?;
-        if legacy != primary {
-            if let Some((obj, parsed)) = self.read_parsed_at(&legacy)? {
-                if parsed.raw.key == key {
-                    return Ok(Some((legacy, obj, parsed)));
-                }
-            }
-        }
-        Ok(None)
+        let meta: RecordMeta = serde_json::from_slice(&plain)?;
+        Ok(Some((obj, meta)))
     }
 
     /// Marks `key` deleted via an LWW tombstone so deletions propagate across devices.
+    /// Uses conditional CAS retries so concurrent updates are never silently clobbered.
     pub fn delete(&self, key: &str) -> Result<()> {
         self.delete_at(key, now_ms())
     }
@@ -274,82 +363,101 @@ impl<T> Collection<T> {
     /// Marks `key` deleted with an explicit timestamp in milliseconds.
     pub fn delete_at(&self, key: &str, updated_at_ms: u64) -> Result<()> {
         let clean = clean_key(key)?;
-        let existing = self.find_existing(clean)?;
-        let (path, next_rev, cond_ver) = match &existing {
-            Some((p, obj, parsed)) => (p.clone(), parsed.raw.rev + 1, Some(obj.version.as_str())),
-            None => (self.key_path(clean)?, 1, None),
-        };
-        let rec = RawRecord {
-            key: clean.to_string(),
-            value: Value::Null,
-            rev: next_rev,
-            updated_at_ms,
-            device_id: self.vault.device_id.clone(),
-            deleted: true,
-        };
-        let raw = serde_json::to_vec(&rec)?;
-        let sealed = self.vault.cipher.seal(&path, &raw)?;
-        let cond = match cond_ver {
-            Some(v) => PutCondition::IfMatch(v),
-            None => PutCondition::Always,
-        };
-        self.vault.driver.put(&path, &sealed, cond)?;
-        Ok(())
+        let path = self.key_path(clean)?;
+        for attempt in 0..MAX_CAS_ATTEMPTS {
+            let existing = self.read_meta_at(&path)?;
+            let (next_rev, cond_ver) = match &existing {
+                Some((obj, meta)) => {
+                    if meta.wins_over_ts(updated_at_ms, &self.vault.device_id) {
+                        return Ok(());
+                    }
+                    (meta.rev + 1, Some(obj.version.clone()))
+                }
+                None => (1, None),
+            };
+            let rec = TombstoneRef {
+                key: clean,
+                value: None,
+                rev: next_rev,
+                updated_at_ms,
+                device_id: &self.vault.device_id,
+                deleted: true,
+            };
+            let raw = serde_json::to_vec(&rec)?;
+            let sealed = self.vault.cipher.seal(&path, &raw)?;
+            let cond = match cond_ver.as_deref() {
+                Some(v) => PutCondition::IfMatch(v),
+                None => PutCondition::IfAbsent,
+            };
+            match self.vault.driver.put(&path, &sealed, cond) {
+                Ok(_) => return Ok(()),
+                Err(Error::PreconditionFailed(_)) => {
+                    cas_backoff(attempt);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Error::PreconditionFailed(format!(
+            "exceeded CAS retry limit deleting key {clean}"
+        )))
     }
 }
 
 impl<T: DeserializeOwned> Collection<T> {
-    /// Reads and deserializes the entry for `key`. Returns `Ok(None)` if absent or deleted.
-    pub fn get(&self, key: &str) -> Result<Option<Entry<T>>> {
-        let Some((_, _, parsed)) = self.find_existing(key)? else {
+    fn read_record_at(&self, path: &str) -> Result<Option<(StoredObject, RemoteRecord<T>)>> {
+        let Some(obj) = self.vault.driver.get(path)? else {
             return Ok(None);
         };
-        if parsed.raw.deleted {
-            return Ok(None);
-        }
-        Ok(Some(decode_entry(parsed)?))
+        let plain = self.vault.cipher.open(path, &obj.data)?;
+        let rec = parse_remote_record::<T>(&plain)?;
+        Ok(Some((obj, rec)))
     }
 
+    /// Reads and deserializes the entry for `key`. Returns `Ok(None)` if absent or deleted.
+    pub fn get(&self, key: &str) -> Result<Option<Entry<T>>> {
+        let clean = clean_key(key)?;
+        let path = self.key_path(clean)?;
+        let Some((_, rec)) = self.read_record_at(&path)? else {
+            return Ok(None);
+        };
+        if rec.key() != clean {
+            return Err(Error::Crypto(format!(
+                "record key mismatch at {path}: expected {clean}, got {}",
+                rec.key()
+            )));
+        }
+        Ok(rec.into_live())
+    }
+}
+
+impl<T: DeserializeOwned + Send> Collection<T> {
     /// Lists all live (non-deleted) entries in this collection, sorted by `key`.
+    /// Fetches and decrypts objects in parallel up to `concurrency`.
     pub fn list(&self) -> Result<Vec<Entry<T>>> {
         let prefix = self.prefix()?;
-        let mut by_key: BTreeMap<String, ParsedRecord> = BTreeMap::new();
-        for path in self.vault.driver.list(&prefix)? {
-            if !path.ends_with(".json") {
-                continue;
-            }
-            if let Some((_, parsed)) = self.read_parsed_at(&path)? {
-                let k = parsed.raw.key.clone();
-                let replace = match by_key.get(&k) {
-                    None => true,
-                    Some(prev) => {
-                        (
-                            parsed.raw.rev,
-                            parsed.raw.updated_at_ms,
-                            parsed.raw.device_id.as_str(),
-                        ) > (
-                            prev.raw.rev,
-                            prev.raw.updated_at_ms,
-                            prev.raw.device_id.as_str(),
-                        )
-                    }
-                };
-                if replace {
-                    by_key.insert(k, parsed);
-                }
+        let paths: Vec<String> = self
+            .vault
+            .driver
+            .list(&prefix)?
+            .into_iter()
+            .filter(|p| p.ends_with(".json"))
+            .collect();
+
+        let fetched = parallel_map(paths, self.concurrency, |path| self.read_record_at(&path))?;
+
+        let mut out = Vec::with_capacity(fetched.len());
+        for item in fetched.into_iter().flatten() {
+            if let Some(entry) = item.1.into_live() {
+                out.push(entry);
             }
         }
-        let mut out = Vec::new();
-        for parsed in by_key.into_values() {
-            if !parsed.raw.deleted {
-                out.push(decode_entry(parsed)?);
-            }
-        }
+        out.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(out)
     }
 }
 
-impl<T: Serialize + DeserializeOwned + Clone> Collection<T> {
+impl<T: Serialize + DeserializeOwned + Clone + Send + Sync> Collection<T> {
     /// Starts building a write request for `key`. Call `.send()` to execute.
     pub fn put<'a>(&'a self, key: impl Into<String>, value: &'a T) -> PutRequest<'a, T> {
         PutRequest {
@@ -363,38 +471,23 @@ impl<T: Serialize + DeserializeOwned + Clone> Collection<T> {
     }
 
     /// Bidirectional sync between a caller-provided `LocalStore<T>` and this remote collection.
+    ///
+    /// Uses remote version tokens (`list_meta` ETag / SHA) stored in `LocalStore::cursor()`
+    /// to skip unchanged keys with zero downloads, and parallelizes fetches & pushes up to
+    /// `concurrency`. Local mutations are batched via `begin_batch()` / `commit_batch()`.
     pub fn sync(&self, local: &mut dyn LocalStore<T>) -> Result<SyncReport> {
         let prefix = self.prefix()?;
         let mut report = SyncReport::default();
 
-        // 1. Snapshot all remote records (including tombstones so deletes propagate).
-        let mut remote_map: BTreeMap<String, (String, StoredObject, ParsedRecord)> =
-            BTreeMap::new();
-        for path in self.vault.driver.list(&prefix)? {
-            if !path.ends_with(".json") {
-                continue;
-            }
-            if let Some((obj, parsed)) = self.read_parsed_at(&path)? {
-                let k = parsed.raw.key.clone();
-                let replace = match remote_map.get(&k) {
-                    None => true,
-                    Some((_, _, prev)) => {
-                        (
-                            parsed.raw.rev,
-                            parsed.raw.updated_at_ms,
-                            parsed.raw.device_id.as_str(),
-                        ) > (
-                            prev.raw.rev,
-                            prev.raw.updated_at_ms,
-                            prev.raw.device_id.as_str(),
-                        )
-                    }
-                };
-                if replace {
-                    remote_map.insert(k, (path, obj, parsed));
-                }
-            }
-        }
+        // 1. Load previous sync cursor (remote ETag/SHA -> last synced state).
+        let prev_cursor = local
+            .cursor()?
+            .and_then(|c| serde_json::from_str::<SyncCursorState>(&c.0).ok())
+            .filter(|s| s.v == 1)
+            .unwrap_or_else(|| SyncCursorState {
+                v: 1,
+                versions: BTreeMap::new(),
+            });
 
         // 2. Snapshot local entries.
         let mut local_map: BTreeMap<String, Entry<T>> = BTreeMap::new();
@@ -402,191 +495,539 @@ impl<T: Serialize + DeserializeOwned + Clone> Collection<T> {
             local_map.insert(entry.key.clone(), entry);
         }
 
-        let mut all_keys: BTreeSet<String> = BTreeSet::new();
-        all_keys.extend(remote_map.keys().cloned());
-        all_keys.extend(local_map.keys().cloned());
+        // 3. Single round-trip metadata listing of remote collection.
+        let metas = self.vault.driver.list_meta(&prefix)?;
+        let mut remote_meta_by_key: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
+        for m in metas {
+            if let Some(key) = key_from_path(&prefix, &m.path) {
+                remote_meta_by_key.insert(key.to_string(), (m.path, m.version));
+            }
+        }
 
-        for key in all_keys {
-            match (local_map.get(&key), remote_map.get(&key)) {
-                // Only on remote -> pull to local (unless tombstoned).
-                (None, Some((_, _, rem_parsed))) => {
-                    if !rem_parsed.raw.deleted {
-                        let rem_entry = decode_entry(ParsedRecord {
-                            raw: rem_parsed.raw.clone(),
-                            legacy_bytes: rem_parsed.legacy_bytes.clone(),
-                        })?;
-                        local.put(rem_entry)?;
-                        report.pulled += 1;
+        let mut next_cursor = SyncCursorState {
+            v: 1,
+            versions: BTreeMap::new(),
+        };
+
+        // 4. Partition remote keys into unchanged-skip vs needs-fetch.
+        let mut to_fetch: Vec<(String, String)> = Vec::new();
+        let mut skipped_keys: BTreeSet<String> = BTreeSet::new();
+
+        for (key, (path, version)) in &remote_meta_by_key {
+            let can_skip = match (version.as_deref(), prev_cursor.versions.get(key)) {
+                (Some(rem_ver), Some(prev_state)) if prev_state.remote_ver == rem_ver => {
+                    match local_map.get(key) {
+                        Some(loc) => prev_state.matches_local(loc),
+                        None => prev_state.deleted,
                     }
                 }
+                _ => false,
+            };
 
-                // Only in local -> push to remote.
+            if can_skip {
+                if let Some(prev_state) = prev_cursor.versions.get(key) {
+                    next_cursor.versions.insert(key.clone(), prev_state.clone());
+                }
+                skipped_keys.insert(key.clone());
+                report.skipped += 1;
+            } else {
+                to_fetch.push((key.clone(), path.clone()));
+            }
+        }
+
+        // 5. Fetch & decrypt only changed/new remote objects in parallel.
+        let fetched_results = parallel_map(to_fetch, self.concurrency, |(key, path)| {
+            let rec = self.read_record_at(&path)?;
+            Ok((key, path, rec))
+        })?;
+
+        let mut remote_map: BTreeMap<String, (String, StoredObject, RemoteRecord<T>)> =
+            BTreeMap::new();
+        for (key, path, rec_opt) in fetched_results {
+            if let Some((obj, rec)) = rec_opt {
+                remote_map.insert(key, (path, obj, rec));
+            }
+        }
+
+        // 6. Build work items for all non-skipped keys.
+        let mut work_keys: BTreeSet<String> = BTreeSet::new();
+        for k in remote_map.keys() {
+            work_keys.insert(k.clone());
+        }
+        for k in local_map.keys() {
+            if !skipped_keys.contains(k) {
+                work_keys.insert(k.clone());
+            }
+        }
+
+        enum LocalOp<T> {
+            Put(Entry<T>),
+            Remove(String),
+        }
+
+        struct KeySyncOutcome<T> {
+            key: String,
+            local_op: Option<LocalOp<T>>,
+            cursor_state: Option<KeySyncState>,
+            pushed: usize,
+            pulled: usize,
+            merged: usize,
+            conflicts: usize,
+        }
+
+        type RemoteTriple<U> = (String, StoredObject, RemoteRecord<U>);
+        type SyncWorkItem<U> = (String, Option<Entry<U>>, Option<RemoteTriple<U>>);
+
+        let work_items: Vec<SyncWorkItem<T>> = work_keys
+            .into_iter()
+            .map(|k| {
+                let loc = local_map.remove(&k);
+                let rem = remote_map.remove(&k);
+                (k, loc, rem)
+            })
+            .collect();
+
+        // 7. Execute resolution & remote pushes in parallel (bounded concurrency).
+        let outcomes = parallel_map(work_items, self.concurrency, |(key, loc, rem)| {
+            match (loc, rem) {
+                // Only on remote -> pull to local (unless tombstoned).
+                (None, Some((_, rem_obj, rem_rec))) => {
+                    let cursor_state = KeySyncState {
+                        remote_ver: rem_obj.version,
+                        rev: rem_rec.rev(),
+                        updated_at_ms: rem_rec.updated_at_ms(),
+                        device_id: rem_rec.device_id().to_string(),
+                        deleted: rem_rec.is_deleted(),
+                    };
+                    let (local_op, pulled) = match rem_rec.into_live() {
+                        Some(entry) => (Some(LocalOp::Put(entry)), 1),
+                        None => (None, 0),
+                    };
+                    Ok(KeySyncOutcome {
+                        key,
+                        local_op,
+                        cursor_state: Some(cursor_state),
+                        pushed: 0,
+                        pulled,
+                        merged: 0,
+                        conflicts: 0,
+                    })
+                }
+
+                // Only in local -> push to remote (with CAS retry if raced).
                 (Some(loc), None) => {
                     if loc.deleted {
                         self.delete_at(&loc.key, loc.updated_at_ms)?;
-                        report.pushed += 1;
+                        let path = self.key_path(&loc.key)?;
+                        let ver = self.vault.driver.head(&path)?.unwrap_or_default();
+                        Ok(KeySyncOutcome {
+                            key,
+                            local_op: None,
+                            cursor_state: Some(KeySyncState {
+                                remote_ver: ver,
+                                rev: loc.rev.max(1),
+                                updated_at_ms: loc.updated_at_ms,
+                                device_id: self.vault.device_id.clone(),
+                                deleted: true,
+                            }),
+                            pushed: 1,
+                            pulled: 0,
+                            merged: 0,
+                            conflicts: 0,
+                        })
                     } else {
-                        let saved = self.write_entry_raw(
-                            &self.key_path(&loc.key)?,
+                        let path = self.key_path(&loc.key)?;
+                        let write_res = self.write_entry_raw(
+                            &path,
                             &loc.key,
                             &loc.value,
                             loc.rev.max(1),
                             loc.updated_at_ms,
                             &loc.device_id,
                             PutCondition::IfAbsent,
-                        )?;
-                        local.put(saved)?;
-                        report.pushed += 1;
+                        );
+                        match write_res {
+                            Ok((saved, ver)) => {
+                                let cursor_state = KeySyncState {
+                                    remote_ver: ver,
+                                    rev: saved.rev,
+                                    updated_at_ms: saved.updated_at_ms,
+                                    device_id: saved.device_id.clone(),
+                                    deleted: false,
+                                };
+                                Ok(KeySyncOutcome {
+                                    key,
+                                    local_op: Some(LocalOp::Put(saved)),
+                                    cursor_state: Some(cursor_state),
+                                    pushed: 1,
+                                    pulled: 0,
+                                    merged: 0,
+                                    conflicts: 0,
+                                })
+                            }
+                            Err(Error::PreconditionFailed(_)) => {
+                                // Remote key appeared concurrently; resolve via standard policy put.
+                                let outcome = self.execute_put(
+                                    &loc.key,
+                                    &loc.value,
+                                    None,
+                                    loc.updated_at_ms,
+                                    &self.policy,
+                                )?;
+                                let ver = self.vault.driver.head(&path)?.unwrap_or_default();
+                                let entry = outcome.entry().clone();
+                                let cursor_state = KeySyncState {
+                                    remote_ver: ver,
+                                    rev: entry.rev,
+                                    updated_at_ms: entry.updated_at_ms,
+                                    device_id: entry.device_id.clone(),
+                                    deleted: entry.deleted,
+                                };
+                                let (pushed, pulled, conflicts) = match &outcome {
+                                    PutOutcome::Saved(_) => (1, 0, 0),
+                                    PutOutcome::Skipped { .. } => (0, 1, 0),
+                                    PutOutcome::Conflict { .. } => (0, 1, 1),
+                                };
+                                Ok(KeySyncOutcome {
+                                    key,
+                                    local_op: Some(LocalOp::Put(entry)),
+                                    cursor_state: Some(cursor_state),
+                                    pushed,
+                                    pulled,
+                                    merged: 0,
+                                    conflicts,
+                                })
+                            }
+                            Err(e) => Err(e),
+                        }
                     }
                 }
 
                 // Present on both sides -> resolve according to Policy.
-                (Some(loc), Some((rem_path, rem_obj, rem_parsed))) => {
-                    let rem_raw = &rem_parsed.raw;
-                    if loc.rev == rem_raw.rev
-                        && loc.updated_at_ms == rem_raw.updated_at_ms
-                        && loc.device_id == rem_raw.device_id
-                        && loc.deleted == rem_raw.deleted
+                (Some(loc), Some((rem_path, rem_obj, rem_rec))) => {
+                    if loc.rev == rem_rec.rev()
+                        && loc.updated_at_ms == rem_rec.updated_at_ms()
+                        && loc.device_id == rem_rec.device_id()
+                        && loc.deleted == rem_rec.is_deleted()
                     {
-                        continue;
+                        return Ok(KeySyncOutcome {
+                            key,
+                            local_op: None,
+                            cursor_state: Some(KeySyncState {
+                                remote_ver: rem_obj.version,
+                                rev: rem_rec.rev(),
+                                updated_at_ms: rem_rec.updated_at_ms(),
+                                device_id: rem_rec.device_id().to_string(),
+                                deleted: rem_rec.is_deleted(),
+                            }),
+                            pushed: 0,
+                            pulled: 0,
+                            merged: 0,
+                            conflicts: 0,
+                        });
                     }
 
                     match &self.policy {
                         Policy::Lww => {
-                            let loc_raw = RawRecord {
-                                key: loc.key.clone(),
-                                value: serde_json::to_value(&loc.value)?,
-                                rev: loc.rev,
-                                updated_at_ms: loc.updated_at_ms,
-                                device_id: loc.device_id.clone(),
-                                deleted: loc.deleted,
-                            };
-                            if rem_raw.wins_over(&loc_raw) {
-                                if rem_raw.deleted {
-                                    local.remove(&key)?;
-                                } else {
-                                    let rem_entry = decode_entry(ParsedRecord {
-                                        raw: rem_raw.clone(),
-                                        legacy_bytes: rem_parsed.legacy_bytes.clone(),
-                                    })?;
-                                    local.put(rem_entry)?;
-                                }
-                                report.pulled += 1;
-                                report.merged += 1;
-                            } else if loc_raw.wins_over(rem_raw) {
+                            if rem_rec.wins_over_ts(loc.updated_at_ms, &loc.device_id) {
+                                let cursor_state = KeySyncState {
+                                    remote_ver: rem_obj.version,
+                                    rev: rem_rec.rev(),
+                                    updated_at_ms: rem_rec.updated_at_ms(),
+                                    device_id: rem_rec.device_id().to_string(),
+                                    deleted: rem_rec.is_deleted(),
+                                };
+                                let local_op = match rem_rec.into_live() {
+                                    Some(entry) => Some(LocalOp::Put(entry)),
+                                    None => Some(LocalOp::Remove(key.clone())),
+                                };
+                                Ok(KeySyncOutcome {
+                                    key,
+                                    local_op,
+                                    cursor_state: Some(cursor_state),
+                                    pushed: 0,
+                                    pulled: 1,
+                                    merged: 1,
+                                    conflicts: 0,
+                                })
+                            } else if (loc.updated_at_ms, loc.device_id.as_str())
+                                > (rem_rec.updated_at_ms(), rem_rec.device_id())
+                            {
                                 if loc.deleted {
                                     self.delete_at(&loc.key, loc.updated_at_ms)?;
+                                    let ver =
+                                        self.vault.driver.head(&rem_path)?.unwrap_or_default();
+                                    Ok(KeySyncOutcome {
+                                        key,
+                                        local_op: None,
+                                        cursor_state: Some(KeySyncState {
+                                            remote_ver: ver,
+                                            rev: rem_rec.rev() + 1,
+                                            updated_at_ms: loc.updated_at_ms,
+                                            device_id: self.vault.device_id.clone(),
+                                            deleted: true,
+                                        }),
+                                        pushed: 1,
+                                        pulled: 0,
+                                        merged: 0,
+                                        conflicts: 0,
+                                    })
                                 } else {
-                                    let saved = self.write_entry_raw(
-                                        rem_path,
+                                    let (saved, ver) = match self.write_entry_raw(
+                                        &rem_path,
                                         &loc.key,
                                         &loc.value,
-                                        rem_raw.rev + 1,
+                                        rem_rec.rev() + 1,
                                         loc.updated_at_ms,
                                         &loc.device_id,
                                         PutCondition::IfMatch(&rem_obj.version),
-                                    )?;
-                                    local.put(saved)?;
+                                    ) {
+                                        Ok(pair) => pair,
+                                        Err(Error::PreconditionFailed(_)) => {
+                                            let out = self.execute_put(
+                                                &loc.key,
+                                                &loc.value,
+                                                None,
+                                                loc.updated_at_ms,
+                                                &Policy::Lww,
+                                            )?;
+                                            let v = self
+                                                .vault
+                                                .driver
+                                                .head(&rem_path)?
+                                                .unwrap_or_default();
+                                            (out.entry().clone(), v)
+                                        }
+                                        Err(e) => return Err(e),
+                                    };
+                                    let cursor_state = KeySyncState {
+                                        remote_ver: ver,
+                                        rev: saved.rev,
+                                        updated_at_ms: saved.updated_at_ms,
+                                        device_id: saved.device_id.clone(),
+                                        deleted: false,
+                                    };
+                                    Ok(KeySyncOutcome {
+                                        key,
+                                        local_op: Some(LocalOp::Put(saved)),
+                                        cursor_state: Some(cursor_state),
+                                        pushed: 1,
+                                        pulled: 0,
+                                        merged: 0,
+                                        conflicts: 0,
+                                    })
                                 }
-                                report.pushed += 1;
+                            } else {
+                                Ok(KeySyncOutcome {
+                                    key,
+                                    local_op: None,
+                                    cursor_state: Some(KeySyncState {
+                                        remote_ver: rem_obj.version,
+                                        rev: rem_rec.rev(),
+                                        updated_at_ms: rem_rec.updated_at_ms(),
+                                        device_id: rem_rec.device_id().to_string(),
+                                        deleted: rem_rec.is_deleted(),
+                                    }),
+                                    pushed: 0,
+                                    pulled: 0,
+                                    merged: 0,
+                                    conflicts: 0,
+                                })
                             }
                         }
 
                         Policy::KeepBoth => {
-                            if rem_raw.deleted {
-                                local.remove(&key)?;
-                                report.pulled += 1;
-                                continue;
+                            if rem_rec.is_deleted() {
+                                if !loc.deleted && loc.updated_at_ms > rem_rec.updated_at_ms() {
+                                    // Preserve unsaved local edits as a conflict copy instead of
+                                    // silently destroying them when remote deleted the key.
+                                    self.write_conflict_copy(&key, &loc.value)?;
+                                    return Ok(KeySyncOutcome {
+                                        key: key.clone(),
+                                        local_op: Some(LocalOp::Remove(key)),
+                                        cursor_state: Some(KeySyncState {
+                                            remote_ver: rem_obj.version,
+                                            rev: rem_rec.rev(),
+                                            updated_at_ms: rem_rec.updated_at_ms(),
+                                            device_id: rem_rec.device_id().to_string(),
+                                            deleted: true,
+                                        }),
+                                        pushed: 0,
+                                        pulled: 1,
+                                        merged: 0,
+                                        conflicts: 1,
+                                    });
+                                }
+                                return Ok(KeySyncOutcome {
+                                    key: key.clone(),
+                                    local_op: Some(LocalOp::Remove(key)),
+                                    cursor_state: Some(KeySyncState {
+                                        remote_ver: rem_obj.version,
+                                        rev: rem_rec.rev(),
+                                        updated_at_ms: rem_rec.updated_at_ms(),
+                                        device_id: rem_rec.device_id().to_string(),
+                                        deleted: true,
+                                    }),
+                                    pushed: 0,
+                                    pulled: 1,
+                                    merged: 0,
+                                    conflicts: 0,
+                                });
                             }
-                            let rem_entry = decode_entry(ParsedRecord {
-                                raw: rem_raw.clone(),
-                                legacy_bytes: rem_parsed.legacy_bytes.clone(),
-                            })?;
-                            if rem_raw.rev > loc.rev && loc.updated_at_ms <= rem_raw.updated_at_ms {
-                                local.put(rem_entry)?;
-                                report.pulled += 1;
-                            } else if loc.rev >= rem_raw.rev
-                                && loc.device_id == rem_raw.device_id
-                                && loc.updated_at_ms > rem_raw.updated_at_ms
+
+                            let rem_entry = rem_rec.into_live().expect("non-deleted remote");
+                            if rem_entry.rev > loc.rev
+                                && loc.updated_at_ms <= rem_entry.updated_at_ms
                             {
-                                let saved = self.write_entry_raw(
-                                    rem_path,
+                                let cursor_state = KeySyncState {
+                                    remote_ver: rem_obj.version,
+                                    rev: rem_entry.rev,
+                                    updated_at_ms: rem_entry.updated_at_ms,
+                                    device_id: rem_entry.device_id.clone(),
+                                    deleted: false,
+                                };
+                                Ok(KeySyncOutcome {
+                                    key,
+                                    local_op: Some(LocalOp::Put(rem_entry)),
+                                    cursor_state: Some(cursor_state),
+                                    pushed: 0,
+                                    pulled: 1,
+                                    merged: 0,
+                                    conflicts: 0,
+                                })
+                            } else if loc.rev >= rem_entry.rev
+                                && loc.device_id == rem_entry.device_id
+                                && loc.updated_at_ms > rem_entry.updated_at_ms
+                            {
+                                let (saved, ver) = self.write_entry_raw(
+                                    &rem_path,
                                     &loc.key,
                                     &loc.value,
-                                    rem_raw.rev + 1,
+                                    rem_entry.rev + 1,
                                     loc.updated_at_ms,
                                     &loc.device_id,
                                     PutCondition::IfMatch(&rem_obj.version),
                                 )?;
-                                local.put(saved)?;
-                                report.pushed += 1;
+                                let cursor_state = KeySyncState {
+                                    remote_ver: ver,
+                                    rev: saved.rev,
+                                    updated_at_ms: saved.updated_at_ms,
+                                    device_id: saved.device_id.clone(),
+                                    deleted: false,
+                                };
+                                Ok(KeySyncOutcome {
+                                    key,
+                                    local_op: Some(LocalOp::Put(saved)),
+                                    cursor_state: Some(cursor_state),
+                                    pushed: 1,
+                                    pulled: 0,
+                                    merged: 0,
+                                    conflicts: 0,
+                                })
                             } else {
-                                let ts = now_ms();
-                                let conflict_key =
-                                    format!("{key}.conflict.{}.{ts}", self.vault.device_id);
-                                let conflict_path = self.key_path(&conflict_key)?;
-                                self.write_entry_raw(
-                                    &conflict_path,
-                                    &conflict_key,
-                                    &loc.value,
-                                    1,
-                                    ts,
-                                    &self.vault.device_id,
-                                    PutCondition::Always,
-                                )?;
-                                local.put(rem_entry)?;
-                                report.conflicts += 1;
-                                report.pulled += 1;
+                                self.write_conflict_copy(&key, &loc.value)?;
+                                let cursor_state = KeySyncState {
+                                    remote_ver: rem_obj.version,
+                                    rev: rem_entry.rev,
+                                    updated_at_ms: rem_entry.updated_at_ms,
+                                    device_id: rem_entry.device_id.clone(),
+                                    deleted: false,
+                                };
+                                Ok(KeySyncOutcome {
+                                    key,
+                                    local_op: Some(LocalOp::Put(rem_entry)),
+                                    cursor_state: Some(cursor_state),
+                                    pushed: 0,
+                                    pulled: 1,
+                                    merged: 0,
+                                    conflicts: 1,
+                                })
                             }
                         }
 
-                        Policy::Fail => {
-                            return Err(Error::PreconditionFailed(format!(
-                                "sync conflict on key {key}"
-                            )));
-                        }
+                        Policy::Fail => Err(Error::PreconditionFailed(format!(
+                            "sync conflict on key {key}"
+                        ))),
 
                         Policy::Custom(merge_fn) => {
-                            if rem_raw.deleted || loc.deleted {
-                                if rem_raw.wins_over_ts(loc.updated_at_ms, &loc.device_id) {
-                                    if rem_raw.deleted {
-                                        local.remove(&key)?;
-                                    } else {
-                                        let rem_entry = decode_entry(ParsedRecord {
-                                            raw: rem_raw.clone(),
-                                            legacy_bytes: rem_parsed.legacy_bytes.clone(),
-                                        })?;
-                                        local.put(rem_entry)?;
-                                    }
-                                    report.pulled += 1;
+                            if rem_rec.is_deleted() || loc.deleted {
+                                if rem_rec.wins_over_ts(loc.updated_at_ms, &loc.device_id) {
+                                    let cursor_state = KeySyncState {
+                                        remote_ver: rem_obj.version,
+                                        rev: rem_rec.rev(),
+                                        updated_at_ms: rem_rec.updated_at_ms(),
+                                        device_id: rem_rec.device_id().to_string(),
+                                        deleted: rem_rec.is_deleted(),
+                                    };
+                                    let local_op = match rem_rec.into_live() {
+                                        Some(entry) => Some(LocalOp::Put(entry)),
+                                        None => Some(LocalOp::Remove(key.clone())),
+                                    };
+                                    return Ok(KeySyncOutcome {
+                                        key,
+                                        local_op,
+                                        cursor_state: Some(cursor_state),
+                                        pushed: 0,
+                                        pulled: 1,
+                                        merged: 0,
+                                        conflicts: 0,
+                                    });
                                 } else {
                                     if loc.deleted {
                                         self.delete_at(&loc.key, loc.updated_at_ms)?;
+                                        let ver =
+                                            self.vault.driver.head(&rem_path)?.unwrap_or_default();
+                                        return Ok(KeySyncOutcome {
+                                            key,
+                                            local_op: None,
+                                            cursor_state: Some(KeySyncState {
+                                                remote_ver: ver,
+                                                rev: rem_rec.rev() + 1,
+                                                updated_at_ms: loc.updated_at_ms,
+                                                device_id: self.vault.device_id.clone(),
+                                                deleted: true,
+                                            }),
+                                            pushed: 1,
+                                            pulled: 0,
+                                            merged: 0,
+                                            conflicts: 0,
+                                        });
                                     } else {
-                                        let saved = self.write_entry_raw(
-                                            rem_path,
+                                        let (saved, ver) = self.write_entry_raw(
+                                            &rem_path,
                                             &loc.key,
                                             &loc.value,
-                                            rem_raw.rev + 1,
+                                            rem_rec.rev() + 1,
                                             loc.updated_at_ms,
                                             &loc.device_id,
                                             PutCondition::IfMatch(&rem_obj.version),
                                         )?;
-                                        local.put(saved)?;
+                                        let cursor_state = KeySyncState {
+                                            remote_ver: ver,
+                                            rev: saved.rev,
+                                            updated_at_ms: saved.updated_at_ms,
+                                            device_id: saved.device_id.clone(),
+                                            deleted: false,
+                                        };
+                                        return Ok(KeySyncOutcome {
+                                            key,
+                                            local_op: Some(LocalOp::Put(saved)),
+                                            cursor_state: Some(cursor_state),
+                                            pushed: 1,
+                                            pulled: 0,
+                                            merged: 0,
+                                            conflicts: 0,
+                                        });
                                     }
-                                    report.pushed += 1;
                                 }
-                                continue;
                             }
-                            let rem_entry = decode_entry(ParsedRecord {
-                                raw: rem_raw.clone(),
-                                legacy_bytes: rem_parsed.legacy_bytes.clone(),
-                            })?;
-                            let merged_val = merge_fn(loc, &rem_entry);
+
+                            let rem_entry = rem_rec.into_live().expect("non-deleted remote");
+                            let merged_val = merge_fn(&loc, &rem_entry);
                             let ts = loc.updated_at_ms.max(rem_entry.updated_at_ms).max(now_ms());
                             let next_rev = rem_entry.rev.max(loc.rev) + 1;
-                            let saved = self.write_entry_raw(
-                                rem_path,
+                            let (saved, ver) = self.write_entry_raw(
+                                &rem_path,
                                 &key,
                                 &merged_val,
                                 next_rev,
@@ -594,18 +1035,59 @@ impl<T: Serialize + DeserializeOwned + Clone> Collection<T> {
                                 &self.vault.device_id,
                                 PutCondition::IfMatch(&rem_obj.version),
                             )?;
-                            local.put(saved)?;
-                            report.merged += 1;
-                            report.pushed += 1;
+                            let cursor_state = KeySyncState {
+                                remote_ver: ver,
+                                rev: saved.rev,
+                                updated_at_ms: saved.updated_at_ms,
+                                device_id: saved.device_id.clone(),
+                                deleted: false,
+                            };
+                            Ok(KeySyncOutcome {
+                                key,
+                                local_op: Some(LocalOp::Put(saved)),
+                                cursor_state: Some(cursor_state),
+                                pushed: 1,
+                                pulled: 0,
+                                merged: 1,
+                                conflicts: 0,
+                            })
                         }
                     }
                 }
 
-                (None, None) => {}
+                (None, None) => Ok(KeySyncOutcome {
+                    key,
+                    local_op: None,
+                    cursor_state: None,
+                    pushed: 0,
+                    pulled: 0,
+                    merged: 0,
+                    conflicts: 0,
+                }),
+            }
+        })?;
+
+        // 8. Commit all local mutations and cursor in a single atomic batch.
+        local.begin_batch()?;
+        for outcome in outcomes {
+            report.pushed += outcome.pushed;
+            report.pulled += outcome.pulled;
+            report.merged += outcome.merged;
+            report.conflicts += outcome.conflicts;
+            if let Some(op) = outcome.local_op {
+                match op {
+                    LocalOp::Put(e) => local.put(e)?,
+                    LocalOp::Remove(k) => local.remove(&k)?,
+                }
+            }
+            if let Some(cs) = outcome.cursor_state {
+                next_cursor.versions.insert(outcome.key, cs);
             }
         }
+        let cursor_json = serde_json::to_string(&next_cursor)?;
+        local.set_cursor(Cursor(cursor_json))?;
+        local.commit_batch()?;
 
-        local.set_cursor(Cursor(now_ms().to_string()))?;
         Ok(report)
     }
 
@@ -619,26 +1101,59 @@ impl<T: Serialize + DeserializeOwned + Clone> Collection<T> {
         updated_at_ms: u64,
         device_id: &str,
         cond: PutCondition<'_>,
-    ) -> Result<Entry<T>> {
-        let rec = RawRecord {
-            key: key.to_string(),
-            value: serde_json::to_value(value)?,
+    ) -> Result<(Entry<T>, String)> {
+        let rec = EntryRef {
+            key,
+            value,
             rev,
             updated_at_ms,
-            device_id: device_id.to_string(),
+            device_id,
             deleted: false,
         };
         let raw = serde_json::to_vec(&rec)?;
         let sealed = self.vault.cipher.seal(path, &raw)?;
-        self.vault.driver.put(path, &sealed, cond)?;
-        Ok(Entry {
-            key: key.to_string(),
-            value: value.clone(),
-            rev,
-            updated_at_ms,
-            device_id: device_id.to_string(),
-            deleted: false,
-        })
+        let version = self.vault.driver.put(path, &sealed, cond)?;
+        Ok((
+            Entry {
+                key: key.to_string(),
+                value: value.clone(),
+                rev,
+                updated_at_ms,
+                device_id: device_id.to_string(),
+                deleted: false,
+            },
+            version,
+        ))
+    }
+
+    /// Writes a guaranteed-unique conflict copy using `PutCondition::IfAbsent` so
+    /// multiple conflicts within the same millisecond can never overwrite each other.
+    fn write_conflict_copy(&self, base_key: &str, value: &T) -> Result<Entry<T>> {
+        let ts = now_ms();
+        for suffix in 0..MAX_CONFLICT_SUFFIX_ATTEMPTS {
+            let conflict_key = if suffix == 0 {
+                format!("{base_key}.conflict.{}.{ts}", self.vault.device_id)
+            } else {
+                format!("{base_key}.conflict.{}.{ts}.{suffix}", self.vault.device_id)
+            };
+            let conflict_path = self.key_path(&conflict_key)?;
+            match self.write_entry_raw(
+                &conflict_path,
+                &conflict_key,
+                value,
+                1,
+                ts,
+                &self.vault.device_id,
+                PutCondition::IfAbsent,
+            ) {
+                Ok((entry, _)) => return Ok(entry),
+                Err(Error::PreconditionFailed(_)) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Error::PreconditionFailed(format!(
+            "failed to allocate unique conflict copy key for {base_key}"
+        )))
     }
 
     fn execute_put(
@@ -650,19 +1165,83 @@ impl<T: Serialize + DeserializeOwned + Clone> Collection<T> {
         policy: &Policy<T>,
     ) -> Result<PutOutcome<T>> {
         let clean = clean_key(key)?;
-        let existing = self.find_existing(clean)?;
+        let path = self.key_path(clean)?;
 
-        // 1. Check explicit `if_rev` CAS precondition first.
-        if let Some(base_rev) = expected_rev {
+        for attempt in 0..MAX_CAS_ATTEMPTS {
+            let existing = self.read_record_at(&path)?;
+
+            // 1. Explicit `if_rev` CAS precondition.
+            if let Some(base_rev) = expected_rev {
+                match existing {
+                    None => {
+                        if base_rev != 0 {
+                            return Err(Error::PreconditionFailed(format!(
+                                "expected rev {base_rev} on absent key {clean}"
+                            )));
+                        }
+                        match self.write_entry_raw(
+                            &path,
+                            clean,
+                            value,
+                            1,
+                            updated_at_ms,
+                            &self.vault.device_id,
+                            PutCondition::IfAbsent,
+                        ) {
+                            Ok((entry, _)) => return Ok(PutOutcome::Saved(entry)),
+                            Err(Error::PreconditionFailed(msg)) => {
+                                if matches!(policy, Policy::Fail) {
+                                    return Err(Error::PreconditionFailed(msg));
+                                }
+                                cas_backoff(attempt);
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    Some((obj, rec)) => {
+                        let effective_rev = if rec.is_deleted() { 0 } else { rec.rev() };
+                        if effective_rev != base_rev {
+                            return self.resolve_diverged(
+                                &path,
+                                &obj,
+                                rec,
+                                clean,
+                                value,
+                                updated_at_ms,
+                                policy,
+                                true,
+                            );
+                        }
+                        let next_rev = rec.rev() + 1;
+                        match self.write_entry_raw(
+                            &path,
+                            clean,
+                            value,
+                            next_rev,
+                            updated_at_ms,
+                            &self.vault.device_id,
+                            PutCondition::IfMatch(&obj.version),
+                        ) {
+                            Ok((entry, _)) => return Ok(PutOutcome::Saved(entry)),
+                            Err(Error::PreconditionFailed(msg)) => {
+                                if matches!(policy, Policy::Fail) {
+                                    return Err(Error::PreconditionFailed(msg));
+                                }
+                                cas_backoff(attempt);
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+            }
+
+            // 2. Unchecked write (no explicit `if_rev`) — always uses conditional CAS
+            //    so concurrent writers never silently overwrite each other.
             match existing {
                 None => {
-                    if base_rev != 0 {
-                        return Err(Error::PreconditionFailed(format!(
-                            "expected rev {base_rev} on absent key {clean}"
-                        )));
-                    }
-                    let path = self.key_path(clean)?;
-                    let write_res = self.write_entry_raw(
+                    match self.write_entry_raw(
                         &path,
                         clean,
                         value,
@@ -670,149 +1249,122 @@ impl<T: Serialize + DeserializeOwned + Clone> Collection<T> {
                         updated_at_ms,
                         &self.vault.device_id,
                         PutCondition::IfAbsent,
-                    );
-                    return match write_res {
-                        Ok(entry) => Ok(PutOutcome::Saved(entry)),
-                        Err(Error::PreconditionFailed(msg)) => self.handle_race_conflict(
+                    ) {
+                        Ok((entry, _)) => return Ok(PutOutcome::Saved(entry)),
+                        Err(Error::PreconditionFailed(msg)) => {
+                            if matches!(policy, Policy::Fail) {
+                                return Err(Error::PreconditionFailed(msg));
+                            }
+                            cas_backoff(attempt);
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Some((obj, rec)) => match policy {
+                    Policy::Lww => {
+                        if rec.wins_over_ts(updated_at_ms, &self.vault.device_id) {
+                            if let Some(remote) = rec.into_live() {
+                                return Ok(PutOutcome::Skipped { remote });
+                            }
+                            // Remote tombstone won over older local write.
+                            return Err(Error::PreconditionFailed(format!(
+                                "remote tombstone is newer than write for {clean}"
+                            )));
+                        }
+                        let next_rev = rec.rev() + 1;
+                        match self.write_entry_raw(
+                            &path,
                             clean,
                             value,
+                            next_rev,
                             updated_at_ms,
-                            policy,
-                            Error::PreconditionFailed(msg),
-                        ),
-                        Err(e) => Err(e),
-                    };
-                }
-                Some((path, obj, parsed)) => {
-                    let effective_rev = if parsed.raw.deleted {
-                        0
-                    } else {
-                        parsed.raw.rev
-                    };
-                    if effective_rev != base_rev {
-                        return self.resolve_diverged(
+                            &self.vault.device_id,
+                            PutCondition::IfMatch(&obj.version),
+                        ) {
+                            Ok((entry, _)) => return Ok(PutOutcome::Saved(entry)),
+                            Err(Error::PreconditionFailed(_)) => {
+                                cas_backoff(attempt);
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    Policy::KeepBoth => {
+                        let next_rev = rec.rev() + 1;
+                        match self.write_entry_raw(
+                            &path,
+                            clean,
+                            value,
+                            next_rev,
+                            updated_at_ms,
+                            &self.vault.device_id,
+                            PutCondition::IfMatch(&obj.version),
+                        ) {
+                            Ok((entry, _)) => return Ok(PutOutcome::Saved(entry)),
+                            Err(Error::PreconditionFailed(_)) => {
+                                return self.handle_keep_both_race(&path, clean, value);
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    Policy::Fail => {
+                        let next_rev = rec.rev() + 1;
+                        let (saved, _) = self.write_entry_raw(
+                            &path,
+                            clean,
+                            value,
+                            next_rev,
+                            updated_at_ms,
+                            &self.vault.device_id,
+                            PutCondition::IfMatch(&obj.version),
+                        )?;
+                        return Ok(PutOutcome::Saved(saved));
+                    }
+                    Policy::Custom(_) => {
+                        match self.resolve_diverged(
                             &path,
                             &obj,
-                            parsed,
+                            rec,
                             clean,
                             value,
                             updated_at_ms,
                             policy,
-                            true,
-                        );
+                            false,
+                        ) {
+                            Ok(outcome) => return Ok(outcome),
+                            Err(Error::PreconditionFailed(_)) => {
+                                cas_backoff(attempt);
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
                     }
-                    let next_rev = parsed.raw.rev + 1;
-                    let write_res = self.write_entry_raw(
-                        &path,
-                        clean,
-                        value,
-                        next_rev,
-                        updated_at_ms,
-                        &self.vault.device_id,
-                        PutCondition::IfMatch(&obj.version),
-                    );
-                    return match write_res {
-                        Ok(entry) => Ok(PutOutcome::Saved(entry)),
-                        Err(Error::PreconditionFailed(msg)) => self.handle_race_conflict(
-                            clean,
-                            value,
-                            updated_at_ms,
-                            policy,
-                            Error::PreconditionFailed(msg),
-                        ),
-                        Err(e) => Err(e),
-                    };
-                }
+                },
             }
         }
 
-        // 2. Unchecked write (no explicit `if_rev`) — behavior governed by `policy`.
-        match existing {
-            None => {
-                let path = self.key_path(clean)?;
-                let cond = match policy {
-                    Policy::Fail => PutCondition::IfAbsent,
-                    _ => PutCondition::Always,
-                };
-                let saved = self.write_entry_raw(
-                    &path,
-                    clean,
-                    value,
-                    1,
-                    updated_at_ms,
-                    &self.vault.device_id,
-                    cond,
-                )?;
-                Ok(PutOutcome::Saved(saved))
-            }
-            Some((path, obj, parsed)) => match policy {
-                Policy::Lww => {
-                    if parsed
-                        .raw
-                        .wins_over_ts(updated_at_ms, &self.vault.device_id)
-                    {
-                        let remote = decode_entry(parsed)?;
-                        return Ok(PutOutcome::Skipped { remote });
-                    }
-                    let next_rev = parsed.raw.rev + 1;
-                    let saved = self.write_entry_raw(
-                        &path,
-                        clean,
-                        value,
-                        next_rev,
-                        updated_at_ms,
-                        &self.vault.device_id,
-                        PutCondition::IfMatch(&obj.version),
-                    )?;
-                    Ok(PutOutcome::Saved(saved))
-                }
-                Policy::KeepBoth => {
-                    let next_rev = parsed.raw.rev + 1;
-                    let write_res = self.write_entry_raw(
-                        &path,
-                        clean,
-                        value,
-                        next_rev,
-                        updated_at_ms,
-                        &self.vault.device_id,
-                        PutCondition::IfMatch(&obj.version),
-                    );
-                    match write_res {
-                        Ok(entry) => Ok(PutOutcome::Saved(entry)),
-                        Err(Error::PreconditionFailed(msg)) => self.handle_race_conflict(
-                            clean,
-                            value,
-                            updated_at_ms,
-                            policy,
-                            Error::PreconditionFailed(msg),
-                        ),
-                        Err(e) => Err(e),
-                    }
-                }
-                Policy::Fail => {
-                    let next_rev = parsed.raw.rev + 1;
-                    let saved = self.write_entry_raw(
-                        &path,
-                        clean,
-                        value,
-                        next_rev,
-                        updated_at_ms,
-                        &self.vault.device_id,
-                        PutCondition::IfMatch(&obj.version),
-                    )?;
-                    Ok(PutOutcome::Saved(saved))
-                }
-                Policy::Custom(_) => self.resolve_diverged(
-                    &path,
-                    &obj,
-                    parsed,
-                    clean,
-                    value,
-                    updated_at_ms,
-                    policy,
-                    false,
-                ),
-            },
+        Err(Error::PreconditionFailed(format!(
+            "exceeded CAS retry limit writing key {clean}"
+        )))
+    }
+
+    fn handle_keep_both_race(
+        &self,
+        path: &str,
+        clean_key: &str,
+        value: &T,
+    ) -> Result<PutOutcome<T>> {
+        let Some((_, rec)) = self.read_record_at(path)? else {
+            return Err(Error::PreconditionFailed(clean_key.to_string()));
+        };
+        let conflict_entry = self.write_conflict_copy(clean_key, value)?;
+        match rec.into_live() {
+            Some(remote) => Ok(PutOutcome::Conflict {
+                remote,
+                conflict_entry,
+            }),
+            None => Ok(PutOutcome::Saved(conflict_entry)),
         }
     }
 
@@ -821,25 +1373,45 @@ impl<T: Serialize + DeserializeOwned + Clone> Collection<T> {
         &self,
         path: &str,
         obj: &StoredObject,
-        parsed: ParsedRecord,
+        rec: RemoteRecord<T>,
         clean_key: &str,
         value: &T,
         updated_at_ms: u64,
         policy: &Policy<T>,
-        explicit_cas: bool,
+        from_explicit_if_rev: bool,
     ) -> Result<PutOutcome<T>> {
         match policy {
             Policy::Fail => Err(Error::PreconditionFailed(format!(
-                "revision mismatch on {clean_key} (remote rev {})",
-                parsed.raw.rev
+                "rev mismatch on key {clean_key} (remote rev {})",
+                rec.rev()
             ))),
-            Policy::Lww if explicit_cas => Err(Error::PreconditionFailed(format!(
-                "revision mismatch on {clean_key} (remote rev {})",
-                parsed.raw.rev
-            ))),
+            Policy::KeepBoth => {
+                let conflict_entry = self.write_conflict_copy(clean_key, value)?;
+                match rec.into_live() {
+                    Some(remote) => Ok(PutOutcome::Conflict {
+                        remote,
+                        conflict_entry,
+                    }),
+                    None => Ok(PutOutcome::Saved(conflict_entry)),
+                }
+            }
             Policy::Lww => {
-                let next_rev = parsed.raw.rev + 1;
-                let saved = self.write_entry_raw(
+                if from_explicit_if_rev {
+                    return Err(Error::PreconditionFailed(format!(
+                        "rev mismatch on key {clean_key} (remote rev {})",
+                        rec.rev()
+                    )));
+                }
+                if rec.wins_over_ts(updated_at_ms, &self.vault.device_id) {
+                    if let Some(remote) = rec.into_live() {
+                        return Ok(PutOutcome::Skipped { remote });
+                    }
+                    return Err(Error::PreconditionFailed(format!(
+                        "remote tombstone is newer than write for {clean_key}"
+                    )));
+                }
+                let next_rev = rec.rev() + 1;
+                let (saved, _) = self.write_entry_raw(
                     path,
                     clean_key,
                     value,
@@ -849,97 +1421,39 @@ impl<T: Serialize + DeserializeOwned + Clone> Collection<T> {
                     PutCondition::IfMatch(&obj.version),
                 )?;
                 Ok(PutOutcome::Saved(saved))
-            }
-            Policy::KeepBoth => {
-                let remote = decode_entry(parsed)?;
-                let conflict_key = format!(
-                    "{clean_key}.conflict.{}.{updated_at_ms}",
-                    self.vault.device_id
-                );
-                let conflict_path = self.key_path(&conflict_key)?;
-                let conflict_entry = self.write_entry_raw(
-                    &conflict_path,
-                    &conflict_key,
-                    value,
-                    1,
-                    updated_at_ms,
-                    &self.vault.device_id,
-                    PutCondition::Always,
-                )?;
-                Ok(PutOutcome::Conflict {
-                    remote,
-                    conflict_entry,
-                })
             }
             Policy::Custom(merge_fn) => {
-                if parsed.raw.deleted {
-                    let next_rev = parsed.raw.rev + 1;
-                    let saved = self.write_entry_raw(
-                        path,
-                        clean_key,
-                        value,
-                        next_rev,
-                        updated_at_ms,
-                        &self.vault.device_id,
-                        PutCondition::IfMatch(&obj.version),
-                    )?;
-                    return Ok(PutOutcome::Saved(saved));
-                }
-                let remote = decode_entry(parsed)?;
-                let local_entry = Entry {
-                    key: clean_key.to_string(),
-                    value: value.clone(),
-                    rev: remote.rev,
-                    updated_at_ms,
-                    device_id: self.vault.device_id.clone(),
-                    deleted: false,
+                let next_rev = rec.rev() + 1;
+                let merged_val = match rec.into_live() {
+                    Some(remote_entry) => {
+                        let local_entry = Entry {
+                            key: clean_key.to_string(),
+                            value: value.clone(),
+                            rev: remote_entry.rev,
+                            updated_at_ms,
+                            device_id: self.vault.device_id.clone(),
+                            deleted: false,
+                        };
+                        merge_fn(&local_entry, &remote_entry)
+                    }
+                    None => value.clone(),
                 };
-                let merged = merge_fn(&local_entry, &remote);
-                let next_rev = remote.rev + 1;
-                let saved = self.write_entry_raw(
+                let (saved, _) = self.write_entry_raw(
                     path,
                     clean_key,
-                    &merged,
+                    &merged_val,
                     next_rev,
                     updated_at_ms,
                     &self.vault.device_id,
                     PutCondition::IfMatch(&obj.version),
                 )?;
                 Ok(PutOutcome::Saved(saved))
-            }
-        }
-    }
-
-    fn handle_race_conflict(
-        &self,
-        clean_key: &str,
-        value: &T,
-        updated_at_ms: u64,
-        policy: &Policy<T>,
-        original_err: Error,
-    ) -> Result<PutOutcome<T>> {
-        match policy {
-            Policy::Fail | Policy::Lww => Err(original_err),
-            Policy::KeepBoth | Policy::Custom(_) => {
-                let Some((path, obj, parsed)) = self.find_existing(clean_key)? else {
-                    return Err(original_err);
-                };
-                self.resolve_diverged(
-                    &path,
-                    &obj,
-                    parsed,
-                    clean_key,
-                    value,
-                    updated_at_ms,
-                    policy,
-                    true,
-                )
             }
         }
     }
 }
 
-/// Fluent builder for `Collection::put(key, &value)`.
+/// Fluent write builder returned by `Collection::put(key, &value)`.
 pub struct PutRequest<'a, T> {
     collection: &'a Collection<T>,
     key: String,
@@ -949,27 +1463,26 @@ pub struct PutRequest<'a, T> {
     policy_override: Option<Policy<T>>,
 }
 
-impl<'a, T: Serialize + DeserializeOwned + Clone> PutRequest<'a, T> {
-    /// Enforces Compare-And-Swap expecting the remote entry to be at `rev`
-    /// (`if_rev(0)` requires the key to be absent or deleted).
+impl<'a, T: Serialize + DeserializeOwned + Clone + Send + Sync> PutRequest<'a, T> {
+    /// Requires the remote entry to currently be at `rev` (`0` means absent/deleted).
     pub fn if_rev(mut self, rev: u64) -> Self {
         self.expected_rev = Some(rev);
         self
     }
 
-    /// Sets an explicit `updated_at_ms` timestamp (useful for deterministic LWW tests).
+    /// Overrides the write timestamp (milliseconds since UNIX epoch).
     pub fn timestamp(mut self, updated_at_ms: u64) -> Self {
         self.updated_at_ms = Some(updated_at_ms);
         self
     }
 
-    /// Overrides the collection's default conflict policy for this write only.
-    pub fn policy(mut self, policy: Policy<T>) -> Self {
+    /// Overrides the collection's default conflict policy for this single write.
+    pub fn with_policy(mut self, policy: Policy<T>) -> Self {
         self.policy_override = Some(policy);
         self
     }
 
-    /// Executes the write request.
+    /// Executes the write against the vault backend.
     pub fn send(self) -> Result<PutOutcome<T>> {
         let ts = self.updated_at_ms.unwrap_or_else(now_ms);
         let policy = self
@@ -981,74 +1494,130 @@ impl<'a, T: Serialize + DeserializeOwned + Clone> PutRequest<'a, T> {
     }
 }
 
-fn clean_key(key: &str) -> Result<&str> {
-    let clean = key.trim().trim_matches('/');
-    if clean.is_empty()
-        || clean.contains('\\')
-        || clean
+fn parse_remote_record<T: DeserializeOwned>(plain: &[u8]) -> Result<RemoteRecord<T>> {
+    let decoded: DecodedRecord<T> = serde_json::from_slice(plain)?;
+    if decoded.deleted {
+        return Ok(RemoteRecord::Tombstone(RecordMeta {
+            key: decoded.key,
+            rev: decoded.rev,
+            updated_at_ms: decoded.updated_at_ms,
+            device_id: decoded.device_id,
+        }));
+    }
+    if let Some(value) = decoded.value {
+        return Ok(RemoteRecord::Live(Entry {
+            key: decoded.key,
+            value,
+            rev: decoded.rev,
+            updated_at_ms: decoded.updated_at_ms,
+            device_id: decoded.device_id,
+            deleted: false,
+        }));
+    }
+    // Only reached when `T` itself can deserialize JSON `null` (e.g. `serde_json::Value`).
+    let entry: Entry<T> = serde_json::from_slice(plain)?;
+    Ok(RemoteRecord::Live(entry))
+}
+
+fn key_from_path<'a>(prefix: &str, path: &'a str) -> Option<&'a str> {
+    let rest = path.strip_prefix(prefix)?;
+    let key = rest.strip_suffix(".json")?;
+    if key.is_empty() {
+        None
+    } else {
+        Some(key)
+    }
+}
+
+/// Bounded parallel map using `std::thread::scope` (zero external async runtime).
+/// Runs inline for 0..=1 items or concurrency == 1; preserves deterministic order.
+fn parallel_map<I, O, F>(items: Vec<I>, concurrency: usize, f: F) -> Result<Vec<O>>
+where
+    I: Send,
+    O: Send,
+    F: Fn(I) -> Result<O> + Sync,
+{
+    let len = items.len();
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    if len == 1 || concurrency <= 1 {
+        let mut out = Vec::with_capacity(len);
+        for item in items {
+            out.push(f(item)?);
+        }
+        return Ok(out);
+    }
+
+    let workers = len.min(concurrency);
+    let slots: Vec<Mutex<Option<I>>> = items.into_iter().map(|i| Mutex::new(Some(i))).collect();
+    let results: Vec<Mutex<Option<O>>> = (0..len).map(|_| Mutex::new(None)).collect();
+    let next_idx = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let first_err: Mutex<Option<Error>> = Mutex::new(None);
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                if failed.load(Ordering::Relaxed) {
+                    break;
+                }
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                if idx >= len {
+                    break;
+                }
+                let item = slots[idx]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .expect("slot taken once");
+                match f(item) {
+                    Ok(val) => {
+                        *results[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(val);
+                    }
+                    Err(e) => {
+                        failed.store(true, Ordering::Relaxed);
+                        let mut guard = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.is_none() {
+                            *guard = Some(e);
+                        }
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(err);
+    }
+
+    let mut out = Vec::with_capacity(len);
+    for slot in results {
+        out.push(
+            slot.into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .expect("every item completed"),
+        );
+    }
+    Ok(out)
+}
+
+pub(crate) fn clean_key(key: &str) -> Result<&str> {
+    let trimmed = key.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.ends_with('/')
+        || trimmed.contains('\0')
+        || trimmed.contains(".tmp.")
+        || trimmed.bytes().any(|b| b < 0x20)
+        || trimmed
             .split('/')
             .any(|seg| seg.is_empty() || seg == "." || seg == "..")
     {
         return Err(Error::InvalidArgument(format!("invalid key: {key}")));
     }
-    Ok(clean)
-}
-
-fn parse_record(plain: &[u8]) -> Result<ParsedRecord> {
-    if let Ok(raw) = serde_json::from_slice::<RawRecord>(plain) {
-        return Ok(ParsedRecord {
-            raw,
-            legacy_bytes: None,
-        });
-    }
-    // Fallback: legacy v0.1.0 Document format (`{id, rev, updated_at_ms, device_id, content_type, content_b64}`).
-    let legacy: LegacyDocument = serde_json::from_slice(plain)?;
-    let bytes = B64
-        .decode(&legacy.content_b64)
-        .map_err(|e| Error::Crypto(format!("invalid legacy document base64: {e}")))?;
-    let value = match String::from_utf8(bytes.clone()) {
-        Ok(s) => Value::String(s),
-        Err(_) => serde_json::to_value(&bytes)?,
-    };
-    Ok(ParsedRecord {
-        raw: RawRecord {
-            key: legacy.id,
-            value,
-            rev: legacy.rev,
-            updated_at_ms: legacy.updated_at_ms,
-            device_id: legacy.device_id,
-            deleted: false,
-        },
-        legacy_bytes: Some(bytes),
-    })
-}
-
-fn decode_entry<T: DeserializeOwned>(parsed: ParsedRecord) -> Result<Entry<T>> {
-    let value = match serde_json::from_value::<T>(parsed.raw.value.clone()) {
-        Ok(v) => v,
-        Err(first_err) => {
-            if let Some(bytes) = parsed.legacy_bytes {
-                // Allow reading legacy binary docs as `Vec<u8>` or JSON structs.
-                if let Ok(v) = serde_json::from_slice::<T>(&bytes) {
-                    v
-                } else if let Ok(v) = serde_json::from_value::<T>(serde_json::to_value(&bytes)?) {
-                    v
-                } else {
-                    return Err(first_err.into());
-                }
-            } else {
-                return Err(first_err.into());
-            }
-        }
-    };
-    Ok(Entry {
-        key: parsed.raw.key,
-        value,
-        rev: parsed.raw.rev,
-        updated_at_ms: parsed.raw.updated_at_ms,
-        device_id: parsed.raw.device_id,
-        deleted: parsed.raw.deleted,
-    })
+    Ok(trimmed)
 }
 
 pub(crate) fn now_ms() -> u64 {

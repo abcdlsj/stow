@@ -1,13 +1,13 @@
-# Stow Wire & Vault Specification (v1)
+# Stow Wire & Vault Specification (v0.2)
 
-Stow provides a single, cross-language sync protocol implemented identically by the **Rust SDK** (`crates/stow`) and **Go SDK** (`github.com/abcdlsj/stow`). Any app written in Rust or Go can read and write the same shared Vault seamlessly.
+Stow defines a single cross-language sync protocol implemented identically by the **Rust SDK** (`crates/stow`), **Go SDK** (`github.com/abcdlsj/stow`), and **Sidecar Daemon** (`crates/stowd`).
 
 ## 1. Shared Vault Profile
 
-Stored locally with `0600` permissions so multiple apps on the same machine discover and reuse a single configured sync backend without asking the user to configure S3/R2/GitHub twice:
+Stored locally with `0600` permissions using `fsync` + atomic rename:
 
 - Default path: `~/.config/stow/vault.json` (override with `STOW_VAULT_PATH`)
-- Per-app isolation: every app opens its own namespace via `Stow::open("zoet")` / `stow.Open("zoet")`, writing strictly under `apps/<app_id>/`.
+- Shared across apps on the same machine; each app isolates its data under nested `Scope` prefixes (`apps/<seg1>/<seg2>/...`).
 
 ```json
 {
@@ -33,58 +33,47 @@ Stored locally with `0600` permissions so multiple apps on the same machine disc
 ```
 
 Supported `backend.type` values:
-- `"s3"` — S3-compatible object storage (Cloudflare R2, AWS S3, Backblaze B2, MinIO, Tigris) using AWS SigV4 + conditional `If-Match` / `If-None-Match`.
-- `"github"` — GitHub private repository via REST Contents API + Git Trees API (no local `git` binary required).
-- `"local"` — Local directory driver (useful for local-folder sync, iCloud/Dropbox bridges, and offline tests).
+- `"s3"` — S3-compatible object storage (Cloudflare R2, AWS S3, Backblaze B2, MinIO, Tigris) using AWS SigV4, `HEAD`, `ListObjectsV2` (with `ETag`), and conditional `If-Match` / `If-None-Match`.
+- `"github"` — GitHub private repository via REST Contents API + Git Trees API (with blob `sha`, no local `git` binary).
+- `"local"` — Local directory driver with cross-process advisory file locking (`<root>/.stow.lock`) + `fsync` atomic rename.
 
 ## 2. Client-Side E2EE (`STOW1` Envelope)
 
-When `encryption.mode == "xchacha20poly1305"`:
-- **Key derivation**: Argon2id (`t=2`, `m=19456` KiB, `p=1`, `output=32` bytes) over UTF-8 passphrase + 16-byte random `salt`.
-- **Cipher**: XChaCha20-Poly1305 with a fresh 24-byte random nonce per write.
-- **AAD**: UTF-8 bytes of the logical object path (e.g. `apps/zoet/kv/...`), binding ciphertext to its path to prevent key-swapping attacks.
-- **Binary layout**:
+- **KDF**: Argon2id (`version = 0x13`, `t = 2`, `m = 19456 KiB`, `p = 1`, `output = 32 bytes`, `salt = 16 random bytes`).
+- **AEAD**: XChaCha20-Poly1305 (`24-byte` random nonce, `16-byte` Poly1305 tag).
+- **Wire layout**: `b"STOW1" || nonce[24] || ciphertext || tag[16]`.
+- **AAD**: Exact logical object path (e.g. `apps/zoet/settings/playback.volume.json`), preventing cross-key ciphertext swapping.
+- **Key check**: `encryption.key_check` seals `b"stow-key-check-v1"` with AAD `"_stow/key_check"` so wrong passphrases fail fast at unlock time.
+
+## 3. Storage Layout
+
+All paths are relative to the optional backend `prefix`:
+
+- **Collection entry**: `apps/<scope...>/<collection>/<key>.json`
+  ```json
+  {
+    "key": "playback.volume",
+    "value": 0.85,
+    "rev": 3,
+    "updated_at_ms": 1735689600000,
+    "device_id": "dev_a1b2c3d4e5f60718",
+    "deleted": false
+  }
   ```
-  [0..5]   ASCII magic "STOW1"
-  [5..29]  24-byte random nonce
-  [29..]   XChaCha20-Poly1305 ciphertext || 16-byte Poly1305 tag
-  ```
+  - Tombstones set `"deleted": true`, `"value": null`, and increment `rev` so deletions propagate reliably across devices.
+  - On `get(key)`, readers verify `record.key == key`.
+  - Conflict copies under `Policy::KeepBoth` are written with `PutCondition::IfAbsent` under `<key>.conflict.<device_id>.<ts_ms>` (appending `.1`, `.2`, ... on same-millisecond collision).
+- **Blobs**: `apps/<scope...>/blobs/<sha256_hex_lowercase>`
+  - Content-addressed by plaintext SHA-256.
+  - `put` checks `head()` first to skip redundant encryption/upload, then writes with `IfAbsent`.
+  - `get` verifies `sha256(plaintext) == hash` on every read.
 
-## 3. Object Path Layout
+## 4. Concurrency, Conflict Policies & Incremental Sync
 
-```
-apps/<app_id>/kv/<sha256(key)>.json        # Per-key LWW record (encrypted)
-apps/<app_id>/docs/<encoded_id>.json       # Versioned document record (encrypted)
-apps/<app_id>/docs/<encoded_id>.conflict.<device_id>.<ts_ms>.json
-apps/<app_id>/blobs/<sha256(plaintext)>    # Content-addressed deduplicated blob (encrypted)
-```
-
-### KV Record (`LWW`)
-```json
-{
-  "key": "playback.volume",
-  "value": 0.85,
-  "updated_at_ms": 1733160000000,
-  "device_id": "dev_a1b2c3",
-  "deleted": false
-}
-```
-Tie-breaking rule: higher `updated_at_ms` wins; on equal timestamp, lexicographically higher `device_id` wins.
-
-### Document Record (Rev + Conflict Copy)
-```json
-{
-  "id": "notes/welcome.md",
-  "rev": 3,
-  "updated_at_ms": 1733160000000,
-  "device_id": "dev_a1b2c3",
-  "content_type": "text/markdown",
-  "content_b64": "<base64>"
-}
-```
-When writing with an expected base revision `base_rev`:
-- If remote has `rev > base_rev` from another device, Stow preserves the local payload under a `.conflict.<device_id>.<ts_ms>` document and returns `Conflict` so no edit is ever lost.
-
-### Content-Addressed Blobs
-- Hash is `hex(SHA-256(plaintext))`.
-- Upload uses `put_if_absent` (`If-None-Match: *` on S3/R2, existence check on GitHub/Local) so identical blobs are never re-uploaded.
+- Every mutation uses conditional CAS (`IfAbsent` or `IfMatch(version)`) with bounded jittered retry loops (`Lww`, `Custom`, `delete`).
+- **Policies**:
+  - `Lww`: total order on `(updated_at_ms, device_id)`.
+  - `KeepBoth`: never overwrites diverged edits; preserves local copy under a guaranteed-unique `.conflict.` key.
+  - `Fail`: returns `PreconditionFailed` immediately on any revision or CAS mismatch (note: in `sync()`, a `Fail` error aborts without rolling back previously pushed independent keys, and does not advance the cursor).
+  - `Custom(merge_fn)`: merges `(local, remote)` deterministically and commits via `IfMatch` CAS retry.
+- **Incremental Sync Cursor**: `LocalStore::cursor()` persists `{"v":1,"versions":{"<key>":{"remote_ver":"...","rev":...,"updated_at_ms":...,"device_id":"...","deleted":...}}}`. On subsequent `sync()`, any key whose `list_meta()` version token and local metadata match the cursor is skipped with zero downloads.
