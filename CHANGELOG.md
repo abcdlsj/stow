@@ -50,12 +50,19 @@ Gates re-run on `8a9eff7` in a detached worktree:
   warnings`, `test --workspace` all green.
 - MSRV checked with a real `rustc 1.89.0` toolchain, not inferred from a newer
   one.
-- Linux cross-build (added after the tag, on `c4998bd`): `cargo zigbuild
+- Linux cross-build (documented after the tag, in `e1ac774`): `cargo zigbuild
   --target x86_64-unknown-linux-gnu|musl --workspace --all-targets` links both
   targets green once `rustup target add` has run and zig + `cargo-zigbuild` are
   on `PATH`. Plain `cargo build --target ...-linux-gnu` fails on a macOS host
-  because `ring` needs a cross C compiler and the target std ships only with
-  `rustup target add`. Neither is a repo defect.
+  for two independent reasons, in this order:
+  1. **Missing target std** — `rustup target add x86_64-unknown-linux-gnu`;
+     without it cargo reports `can't find crate for 'core'` / "the target may
+     not be installed".
+  2. **No cross C compiler** — once std is present, `ring`'s build script still
+     fails with `cc-rs: failed to find tool "x86_64-linux-gnu-gcc"`. The chain
+     is `ring` ← `rustls` ← `ureq` ← `stow`; `ring` is the only crypto backend
+     in `Cargo.lock` (no `aws-lc-rs`). zig supplies the CC.
+  Neither is a repo defect.
 - Not yet run: the linux test binaries cannot be executed on macOS. Running
   `cargo test --target x86_64-unknown-linux-gnu -p stow` needs a Linux host or a
   container runtime.
