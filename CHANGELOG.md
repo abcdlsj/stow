@@ -50,7 +50,7 @@ Gates re-run on `8a9eff7` in a detached worktree:
   warnings`, `test --workspace` all green.
 - MSRV checked with a real `rustc 1.89.0` toolchain, not inferred from a newer
   one.
-- Linux cross-build (documented after the tag, in `e1ac774`): `cargo zigbuild
+- Linux cross-build (documented after the `v0.2.0` tag): `cargo zigbuild
   --target x86_64-unknown-linux-gnu|musl --workspace --all-targets` links both
   targets green once `rustup target add` has run and zig + `cargo-zigbuild` are
   on `PATH`. Plain `cargo build --target ...-linux-gnu` fails on a macOS host
