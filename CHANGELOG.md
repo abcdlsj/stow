@@ -58,10 +58,14 @@ Gates re-run on `8a9eff7` in a detached worktree:
   1. **Missing target std** — `rustup target add x86_64-unknown-linux-gnu`;
      without it cargo reports `can't find crate for 'core'` / "the target may
      not be installed".
-  2. **No cross C compiler** — once std is present, `ring`'s build script still
-     fails with `cc-rs: failed to find tool "x86_64-linux-gnu-gcc"`. The chain
-     is `ring` ← `rustls` ← `ureq` ← `stow`; `ring` is the only crypto backend
-     in `Cargo.lock` (no `aws-lc-rs`). zig supplies the CC.
+  2. **No cross C compiler** — once std is present, whatever crypto backend
+     `rustls` selects still fails: `cargo` reports `failed to run custom build
+     command for <backend>` with `ToolNotFound: failed to find tool
+     "x86_64-linux-gnu-gcc"`. The backend depends on how the dependency graph
+     resolves (`Cargo.lock` is gitignored): `ring` with `ureq 3.5.x`, or
+     `aws-lc-sys` via `aws-lc-rs` with `ureq 3.6.x`. Both failure modes were
+     reproduced — one with a stale local lock, one from a fresh
+     `cargo generate-lockfile`. zig supplies the CC either way.
   Neither is a repo defect.
 - Not yet run: the linux test binaries cannot be executed on macOS. Running
   `cargo test --target x86_64-unknown-linux-gnu -p stow` needs a Linux host or a
