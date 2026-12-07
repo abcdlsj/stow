@@ -11,7 +11,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 )
 
@@ -408,12 +407,12 @@ func (s *JsonFileStore[T]) flushNow() error {
 	if err != nil {
 		return err
 	}
-	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
+	if err := lockExclusive(lockFile); err != nil {
 		_ = lockFile.Close()
 		return err
 	}
 	defer func() {
-		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+		_ = unlock(lockFile)
 		_ = lockFile.Close()
 	}()
 

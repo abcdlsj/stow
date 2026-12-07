@@ -20,7 +20,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 )
 
@@ -373,13 +372,13 @@ func (d *localDriver) acquireLock() (func(), error) {
 		localDriverMu.Unlock()
 		return nil, err
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+	if err := lockExclusive(f); err != nil {
 		_ = f.Close()
 		localDriverMu.Unlock()
 		return nil, err
 	}
 	return func() {
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = unlock(f)
 		_ = f.Close()
 		localDriverMu.Unlock()
 	}, nil
