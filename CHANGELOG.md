@@ -50,6 +50,12 @@ Gates re-run on `8a9eff7` in a detached worktree:
   warnings`, `test --workspace` all green.
 - MSRV checked with a real `rustc 1.89.0` toolchain, not inferred from a newer
   one.
-- Known environment gap: `--target x86_64-unknown-linux-gnu` cross-build could
-  not run on the release host (missing prebuilt std, `subtle` / `typenum` fail
-  to compile). Local toolchain limitation, not a repo defect.
+- Linux cross-build (added after the tag, on `c4998bd`): `cargo zigbuild
+  --target x86_64-unknown-linux-gnu|musl --workspace --all-targets` links both
+  targets green once `rustup target add` has run and zig + `cargo-zigbuild` are
+  on `PATH`. Plain `cargo build --target ...-linux-gnu` fails on a macOS host
+  because `ring` needs a cross C compiler and the target std ships only with
+  `rustup target add`. Neither is a repo defect.
+- Not yet run: the linux test binaries cannot be executed on macOS. Running
+  `cargo test --target x86_64-unknown-linux-gnu -p stow` needs a Linux host or a
+  container runtime.
